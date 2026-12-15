@@ -1,0 +1,330 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+)
+
+type options struct {
+	rev, provider, model, auditModel, context, html, ask, show, image, test string
+	work, staged, stdin, noCache, full, json, interactive, doctor, fast     bool
+	jobs                                                                    int
+	timeout                                                                 time.Duration
+}
+
+func parse(args []string) (options, error) {
+	o := options{}
+	f := flag.NewFlagSet("wiff", flag.ContinueOnError)
+	f.Usage = func() {
+		fmt.Fprintln(f.Output(), `wiff [flags] [revision | base..head | main...HEAD]
+  wiff                          review HEAD against its first parent
+  wiff --provider both -staged   review with Codex, audit with Claude
+  git diff | wiff                review a patch without repository access`)
+		f.PrintDefaults()
+	}
+	f.StringVar(&o.provider, "provider", os.Getenv("WIFF_PROVIDER"), "auto, codex, claude, or both")
+	f.StringVar(&o.model, "model", "", "review model (default from provider)")
+	f.StringVar(&o.auditModel, "audit-model", "", "audit model (default from auditor)")
+	f.BoolVar(&o.fast, "fast", false, "single pass, skip independent audit")
+	f.BoolVar(&o.doctor, "doctor", false, "check Codex and Claude sign-in")
+	f.BoolVar(&o.work, "w", false, "unstaged tracked changes")
+	f.BoolVar(&o.staged, "staged", false, "staged changes")
+	f.BoolVar(&o.stdin, "stdin", false, "read a patch without repository context")
+	f.BoolVar(&o.noCache, "no-cache", false, "disable cache reads and writes")
+	f.BoolVar(&o.full, "full", false, "include the full original diff")
+	f.StringVar(&o.show, "show", "", "print one original hunk, e.g. H3 (offline)")
+	f.BoolVar(&o.json, "json", false, "print the full report as JSON")
+	f.StringVar(&o.html, "html", "", "save a standalone HTML review to a new file")
+	f.StringVar(&o.context, "context", "", "PR description or issue context text file")
+	f.StringVar(&o.ask, "ask", "", "answer a follow-up question about the review")
+	f.BoolVar(&o.interactive, "i", false, "interactive follow-up questions and hunk navigation")
+	f.IntVar(&o.jobs, "jobs", 2, "maximum parallel investigations for large diffs")
+	f.DurationVar(&o.timeout, "timeout", 15*time.Minute, "review timeout")
+	f.StringVar(&o.test, "test", "", "test command to run in Docker on both snapshots")
+	f.StringVar(&o.image, "image", "", "local Docker image for --test (requires sh)")
+	if err := f.Parse(args); err != nil {
+		return o, err
+	}
+	if o.provider == "" {
+		o.provider = "auto"
+	}
+	o.rev = f.Arg(0)
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice == 0 && !o.work && !o.staged && o.rev == "" && !o.interactive {
+		o.stdin = true
+	}
+	n := f.NArg()
+	for _, v := range []bool{o.work, o.staged, o.stdin} {
+		if v {
+			n++
+		}
+	}
+	if n > 1 {
+		return o, errors.New("choose one revision, range, -w, --staged or --stdin")
+	}
+	if o.jobs < 1 || o.timeout <= 0 {
+		return o, errors.New("jobs and timeout must be positive")
+	}
+	if o.fast && (o.provider == "both" || o.auditModel != "") {
+		return o, errors.New("--fast skips the audit, remove --provider both or --audit-model")
+	}
+	if o.json && (o.ask != "" || o.interactive) || o.interactive && o.stdin {
+		return o, errors.New("use terminal output and non-piped input for interactive review, omit --json for --ask")
+	}
+	if (o.image == "") != (o.test == "") || strings.HasPrefix(o.image, "-") || o.test != "" && o.stdin {
+		return o, errors.New("--test and --image require each other and a repository snapshot")
+	}
+	return o, nil
+}
+
+func providers(ctx context.Context, o options, tmp string) ([]Client, error) {
+	var result []Client
+	var problems []error
+	for _, name := range []string{"codex", "claude"} {
+		if !o.doctor && o.provider != "auto" && o.provider != "both" && o.provider != name {
+			continue
+		}
+		c, err := checkClient(ctx, tmp, name, o.model)
+		if err != nil {
+			problems = append(problems, err)
+			if o.doctor {
+				fmt.Println(name, err)
+			}
+			continue
+		}
+		if o.doctor {
+			fmt.Println(c.Version, "· signed in via", map[string]string{"codex": "ChatGPT", "claude": "Claude.ai"}[name])
+		}
+		result = append(result, c)
+		if !o.doctor && o.provider == "auto" {
+			break
+		}
+	}
+	if len(result) == 0 || o.provider == "both" && len(result) < 2 {
+		if len(problems) == 0 {
+			return nil, errors.New("provider must be auto, codex, claude or both")
+		}
+		return nil, errors.Join(problems...)
+	}
+	if !o.fast {
+		if len(result) == 1 {
+			result = append(result, result[0])
+		} else {
+			result[1].Model = ""
+		}
+		if o.auditModel != "" {
+			result[1].Model = o.auditModel
+		}
+	}
+	return result, nil
+}
+
+const protocol = "wiff-v2"
+
+func cachePath(o options, in Input, clients []Client) string {
+	if o.noCache || o.test != "" {
+		return ""
+	}
+	root, ok := os.LookupEnv("WIFF_CACHE")
+	if !ok {
+		p, err := os.UserCacheDir()
+		if err != nil {
+			return ""
+		}
+		root = filepath.Join(p, "wiff")
+	}
+	if root == "" {
+		return ""
+	}
+	key := digest(encode([]any{protocol, guide, schema(reflect.TypeOf(Review{})), clients, in}))
+	return filepath.Join(root, key+".json")
+}
+
+func load(path string) (Review, bool) {
+	var r Review
+	if path == "" {
+		return r, false
+	}
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return r, false
+	}
+	err := json.Unmarshal(b, &r)
+	return r, err == nil
+}
+
+func store(path string, r Review) error {
+	if path == "" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "review-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(encode(r))
+	e := f.Close()
+	if err != nil {
+		return err
+	}
+	if e != nil {
+		return e
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func run(ctx context.Context, o options) error {
+	tmp, err := os.MkdirTemp("", "wiff-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if o.doctor {
+		_, err = providers(ctx, o, tmp)
+		return err
+	}
+	deadline, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+	if o.context != "" {
+		b, e := os.ReadFile(o.context)
+		if e != nil {
+			return e
+		}
+		o.context = string(b)
+	}
+	in, r, err := collect(deadline, o, tmp)
+	if err != nil {
+		return err
+	}
+	if o.show != "" {
+		return show(in, o.show)
+	}
+	clients, err := providers(deadline, o, tmp)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(tmp, "review")
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	key := cachePath(o, in, clients)
+	report := Report{}
+	if saved, ok := load(key); ok && in.citedFiles(r, tmp, saved) == nil {
+		if excerpts, e := validate(saved, in.Hunks, tmp); e == nil {
+			report = Report{in, saved, excerpts, clients, "cached"}
+			fmt.Fprintln(os.Stderr, "wiff  cached")
+		}
+	}
+	if report.Summary == "" || o.ask != "" || o.interactive {
+		if err = in.prepare(r, dir); err != nil {
+			return err
+		}
+		if o.test != "" {
+			for _, name := range []string{"base", "head"} {
+				t, e := sandbox(deadline, dir, name, o.image, o.test)
+				if e != nil {
+					return e
+				}
+				in.Tests = append(in.Tests, t)
+			}
+		}
+		for name, b := range map[string][]byte{"history.txt": []byte(in.History), "context.txt": []byte(in.Context), "tests.json": encode(in.Tests)} {
+			if err = os.WriteFile(filepath.Join(dir, name), b, 0400); err != nil {
+				return err
+			}
+		}
+	}
+	if report.Summary == "" {
+		report, err = review(deadline, o, dir, in, clients)
+		if err != nil {
+			return err
+		}
+		if err = store(key, report.Review); err != nil {
+			fmt.Fprintln(os.Stderr, "wiff  cache write failed", err)
+		}
+	}
+	if o.html != "" {
+		if err = writeHTML(o.html, report); err != nil {
+			return err
+		}
+	}
+	if o.json {
+		return json.NewEncoder(os.Stdout).Encode(report)
+	}
+	render(report, o.full)
+	if o.ask == "" && !o.interactive {
+		return nil
+	}
+	if err = os.WriteFile(filepath.Join(dir, "review.json"), encode(report.Review), 0400); err != nil {
+		return err
+	}
+	var history []exchange
+	question := func(q string) error {
+		c, stop := context.WithTimeout(ctx, o.timeout)
+		defer stop()
+		return ask(c, clients[0], dir, report, q, &history)
+	}
+	if o.ask != "" {
+		if err = question(o.ask); err != nil {
+			return err
+		}
+	}
+	if o.interactive {
+		s := bufio.NewScanner(os.Stdin)
+		for {
+			fmt.Fprint(os.Stderr, "wiff [Hn, /diff, /quit, or ask] › ")
+			if !s.Scan() {
+				return s.Err()
+			}
+			q := strings.TrimSpace(s.Text())
+			switch {
+			case q == "":
+				continue
+			case q == "/quit":
+				return nil
+			case q == "/diff":
+				fmt.Println(clean(in.Diff))
+			case slices.ContainsFunc(in.Hunks, func(h Hunk) bool { return h.ID == q }):
+				_ = show(in, q)
+			default:
+				if err = question(q); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+				}
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
+}
+
+func main() {
+	o, err := parse(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err == nil {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		err = run(ctx, o)
+		cancel()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "wiff:", err)
+		os.Exit(1)
+	}
+}

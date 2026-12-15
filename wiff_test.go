@@ -1,0 +1,357 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func write(t *testing.T, p, s string) {
+	t.Helper()
+	if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func repoFixture(t *testing.T) func(...string) string {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	git := func(args ...string) string {
+		t.Helper()
+		b, err := exec.Command("git", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v %v %s", args, err, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	git("init", "-q", "-b", "main")
+	git("config", "user.name", "Test")
+	git("config", "user.email", "test@example.invalid")
+	write(t, "app.py", "from legacy import parse\n")
+	write(t, "other.txt", "A\n")
+	if err := os.Symlink("/etc/passwd", "link"); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-qm", "first")
+	write(t, "app.py", "from new import parse\n")
+	git("commit", "-qam", "second")
+	write(t, "app.py", "from staged import parse\n")
+	git("add", "app.py")
+	write(t, "app.py", "from work import parse\n")
+	write(t, "private", "secret")
+	return git
+}
+
+func TestTrees(t *testing.T) {
+	git := repoFixture(t)
+	before := git("status", "--porcelain")
+	for _, tc := range []struct {
+		o        options
+		old, new string
+	}{
+		{options{rev: "HEAD"}, "legacy", "new"}, {options{rev: "HEAD~..HEAD"}, "legacy", "new"}, {options{rev: "HEAD~...HEAD"}, "legacy", "new"}, {options{staged: true}, "new", "staged"}, {options{work: true}, "staged", "work"},
+	} {
+		in, r, e := collect(t.Context(), tc.o, t.TempDir())
+		if e != nil {
+			t.Fatal(e)
+		}
+		dir := t.TempDir()
+		if e = in.prepare(r, dir); e != nil {
+			t.Fatal(e)
+		}
+		for name, value := range map[string]string{"base": tc.old, "head": tc.new} {
+			text, e := excerpt(dir, name+"/app.py#1-1")
+			if e != nil || text != "from "+value+" import parse" {
+				t.Fatalf("%+v %s %q %v", tc.o, name, text, e)
+			}
+			for _, path := range []string{"link", "private", ".git"} {
+				if _, e := os.Lstat(filepath.Join(dir, name, path)); !os.IsNotExist(e) {
+					t.Fatal("unexpected file in snapshot", path)
+				}
+			}
+		}
+		if len(in.Hunks) != 1 || !strings.Contains(in.Hunks[0].Text, "+"+"from "+tc.new) {
+			t.Fatal(in)
+		}
+	}
+	if git("status", "--porcelain") != before {
+		t.Fatal("status changed")
+	}
+	first, _, e := collect(t.Context(), options{rev: "HEAD~"}, t.TempDir())
+	if e != nil || len(first.Hunks) != 3 {
+		t.Fatal(first, e)
+	}
+}
+
+func TestDiff(t *testing.T) {
+	raw := "diff --git a/main.go b/main.go\nold mode 100644\nnew mode 100755\n--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-old\n+new\n@@ -6 +6 @@\n-A\n+B\ndiff --git a/pic b/pic\nBinary files a/pic and b/pic differ\ndiff --git a/x b/y\nrename from x\nrename to y\n"
+	hs, err := splitDiff(raw)
+	if err != nil || len(hs) != 5 {
+		t.Fatal(hs, err)
+	}
+	for i, want := range []string{"old mode", "-old", "-A", "Binary files", "rename from"} {
+		if !strings.Contains(hs[i].Text, want) {
+			t.Fatal(hs[i])
+		}
+	}
+	if _, e := splitDiff("plain prose"); e == nil {
+		t.Fatal("accepted non-diff")
+	}
+	if _, e := splitDiff("diff --cc a\n@@@"); e == nil {
+		t.Fatal("accepted combined diff")
+	}
+}
+
+func valid() Review {
+	return Review{"Change parser", []Group{{Title: "Swap parser", Explanation: "Changes behavior.", Primary: []string{"H1"}, Supporting: []string{}, Mechanical: []string{}, Unresolved: []string{}, Citations: []string{}, Findings: []Finding{}, Questions: []string{}}}}
+}
+
+func TestValidate(t *testing.T) {
+	hs := []Hunk{{ID: "H1"}, {ID: "H2"}}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "head"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "head", "file"), "alpha\nbeta\n")
+	r := valid()
+	if _, err := validate(r, hs, dir); err == nil {
+		t.Fatal("missing ID")
+	}
+	g := &r.Groups[0]
+	g.Unresolved = []string{"H2"}
+	g.Citations = []string{"head/file#1-2"}
+	x, err := validate(r, hs, dir)
+	if err != nil || x[g.Citations[0]] != "alpha\nbeta" {
+		t.Fatal(x, err)
+	}
+	g.Supporting = []string{"H1"}
+	if _, err := validate(r, hs, dir); err == nil {
+		t.Fatal("duplicate")
+	}
+	g.Supporting = nil
+	g.Findings = []Finding{{"low", "Problem", []string{"H8"}}}
+	if _, err := validate(r, hs, dir); err == nil {
+		t.Fatal("unverified evidence")
+	}
+	for _, ref := range []string{"head/../file#1-1", "head/file#2-3", "head/file#2-1", "base/file#1-1", "head//etc/passwd#1-1"} {
+		if _, e := excerpt(dir, ref); e == nil {
+			t.Fatal(ref)
+		}
+	}
+}
+
+func TestClaudeFormats(t *testing.T) {
+	for _, raw := range []string{`{"structured_output":{"ok":true}}`, `[{"type":"assistant"},{"type":"result","structured_output":{"ok":true}}]`, `{"result":"{\"ok\":true}"}`} {
+		b, e := claudeResult([]byte(raw))
+		if e != nil || string(b) != `{"ok":true}` {
+			t.Fatal(string(b), e)
+		}
+	}
+	for _, raw := range []string{`{"is_error":true,"result":"denied"}`, `[]`, `null`} {
+		if _, e := claudeResult([]byte(raw)); e == nil {
+			t.Fatal(raw)
+		}
+	}
+}
+
+func TestProviderEnvironment(t *testing.T) {
+	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "OPENAI_API_KEY", "CODEX_API_KEY", "GIT_DIR", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY"} {
+		t.Setenv(k, "inherited")
+		if slices.Contains(cleanEnv(), k+"=inherited") {
+			t.Fatal(k)
+		}
+	}
+}
+
+func TestCLI(t *testing.T) {
+	repoFixture(t)
+	tmp := t.TempDir()
+	t.Setenv("PATH", tmp+":"+os.Getenv("PATH"))
+	t.Setenv("WIFF_CACHE", filepath.Join(tmp, "cache"))
+	marker := filepath.Join(tmp, "calls")
+	write(t, filepath.Join(tmp, "fake"), string(encode(valid())))
+	for _, name := range []string{"codex", "claude"} {
+		path := filepath.Join(tmp, name)
+		write(t, path, `#!/bin/sh
+set -eu
+case "$*" in
+ *--version*) echo "test 1";exit;;
+ *login*status*) echo "Logged in using ChatGPT";exit;;
+ *auth*status*) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}';exit;;
+esac
+cat > /dev/null
+test -e base/app.py && test -e head/app.py && test -e changes/H1.diff || exit 2
+echo "${0##*/}" >> "${0%/*}/calls"
+FAKE=$(cat "${0%/*}/fake")
+case "$0" in
+ *codex)
+ while [ "$1" != "--output-last-message" ];do shift;done
+ printf '%s' "$FAKE" > "$2";;
+ *claude) printf '{"type":"result","structured_output":%s}' "$FAKE";;
+esac
+`)
+		if e := os.Chmod(path, 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	o := options{rev: "HEAD", provider: "both", jobs: 1, timeout: time.Minute}
+	for range 2 {
+		if err := run(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := os.ReadFile(marker)
+	if err != nil || string(b) != "codex\nclaude\n" {
+		t.Fatal(string(b), err)
+	}
+	o.context = "issue.txt"
+	write(t, o.context, "New context")
+	if err = run(t.Context(), o); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(marker)
+	if strings.Count(string(b), "codex") != 2 {
+		t.Fatal("cached stale context")
+	}
+}
+
+func TestRender(t *testing.T) {
+	code := "+</pre><script>alert(1)</script>\n"
+	r := Report{Input: Input{Diff: code, Hunks: []Hunk{{ID: "H1", Text: code}}}, Review: valid()}
+	var b bytes.Buffer
+	if e := htmlReport(&b, r); e != nil {
+		t.Fatal(e)
+	}
+	if strings.Contains(b.String(), "<script>") || !strings.Contains(b.String(), "&lt;script&gt;") {
+		t.Fatal(b.String())
+	}
+	b.Reset()
+	r.Summary = "hi\x1b[0m"
+	terminal(&b, r, false, false)
+	if strings.Contains(b.String(), "\x1b") || !strings.Contains(b.String(), code) {
+		t.Fatal(b.String())
+	}
+}
+
+func TestCache(t *testing.T) {
+	t.Setenv("WIFF_CACHE", t.TempDir())
+	a := Input{Base: "1", Head: "2"}
+	b := a
+	b.Base = "3"
+	if cachePath(options{}, a, nil) == cachePath(options{}, b, nil) {
+		t.Fatal("reused cache")
+	}
+	if cachePath(options{test: "run"}, a, nil) != "" {
+		t.Fatal("cached a test")
+	}
+}
+
+func TestBatches(t *testing.T) {
+	var hs []Hunk
+	for i := 0; i < 241; i++ {
+		hs = append(hs, Hunk{ID: fmt.Sprint(i)})
+	}
+	if !reflect.DeepEqual(slices.Concat(batches(hs)...), hs) {
+		t.Fatal("lost hunks")
+	}
+}
+
+func TestSandbox(t *testing.T) {
+	image := os.Getenv("WIFF_TEST_IMAGE")
+	if image == "" {
+		t.Skip("requires local Docker image")
+	}
+	dir := t.TempDir()
+	if e := os.Mkdir(filepath.Join(dir, "base"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	write(t, filepath.Join(dir, "base", "file"), "original")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	res, e := sandbox(ctx, dir, "base", image, "cat file && echo changed > file && exit 3")
+	if e != nil || res.Exit != 3 || !strings.Contains(res.Output, "original") {
+		t.Fatal(res, e)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "base", "file"))
+	if string(data) != "original" {
+		t.Fatal("changed source")
+	}
+}
+
+func TestReviewSchema(t *testing.T) {
+	data := encode(schema(reflect.TypeOf(Review{})))
+	if !json.Valid(data) || !bytes.Contains(data, []byte("properties")) {
+		t.Fatal(string(data))
+	}
+}
+
+func TestPlanning(t *testing.T) {
+	hs := []Hunk{{ID: "H1"}, {ID: "H2"}, {ID: "H3"}, {ID: "H4"}}
+	p := Plan{[]Area{{"cache", []string{"H1", "H4"}}, {"retries", []string{"H2-H3"}}}}
+	jobs, err := partition(hs, p, 2)
+	if err != nil || len(jobs) != 2 || jobs[0].hunks[1].ID != "H4" || jobs[1].hunks[1].ID != "H3" {
+		t.Fatal(jobs, err)
+	}
+	for _, bad := range []string{"H2", "H2-H4", "H3-H2", "H2-H8", ""} {
+		p.Areas[1].IDs = []string{bad}
+		if _, e := partition(hs, p, 2); e == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	groups := map[string]Group{"G1": {Title: "cache"}, "G2": {Title: "wrong", Primary: []string{"H3"}}}
+	for _, order := range [][]string{nil, {"G1"}, {"G2", "G2"}, {"G1", "G4"}} {
+		if _, err = ordered(groups, Overview{"test", order, nil}); err == nil {
+			t.Fatal(order)
+		}
+	}
+	result, err := ordered(groups, Overview{"test", []string{"G2", "G1"}, []Correction{{ID: "G2", Title: "retries", Explanation: "fixed", Questions: []string{"interaction?"}}}})
+	if err != nil || result.Groups[0].Title != "retries" || !slices.Equal(result.Groups[0].Primary, []string{"H3"}) || len(result.Groups[0].Questions) != 1 {
+		t.Fatal(result, err)
+	}
+}
+
+func TestSparseCitations(t *testing.T) {
+	repoFixture(t)
+	in, r, err := collect(t.Context(), options{work: true}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	saved := valid()
+	saved.Groups[0].Citations = []string{"head/app.py#1-1", "base/app.py#1-1"}
+	if err = in.citedFiles(r, dir, saved); err != nil {
+		t.Fatal(err)
+	}
+	excerpts, err := validate(saved, in.Hunks, dir)
+	if err != nil || excerpts["head/app.py#1-1"] != "from work import parse" {
+		t.Fatal(excerpts, err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "head", "other.txt")); !os.IsNotExist(err) {
+		t.Fatal("unrelated blob extracted")
+	}
+}
+
+func TestHeaders(t *testing.T) {
+	for _, tc := range []struct{ src, want string }{
+		{"diff --git a/a b/a\nnew file mode 100755\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+exec\n", "new file mode 100755"},
+		{"--- old\n+++ new\n@@ -1 +1 @@\n-a\n+b\n", "+++ new"},
+		{"diff --git a/a b/a\nBinary files a/a and b/a differ\n", "diff --git"},
+	} {
+		hs, e := splitDiff(tc.src)
+		if e != nil || len(hs) != 1 || strings.Count(hs[0].patch(), tc.want) != 1 {
+			t.Fatal(hs, e)
+		}
+	}
+}
