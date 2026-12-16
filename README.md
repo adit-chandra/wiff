@@ -2,6 +2,8 @@
 
 Get a wiff of what changed. Wiff walks you through a Git change by behavior, shows the original code behind each decision, and calls out potential regressions and missing tests.
 
+The name is the point: a review should let you smell the changes that matter before you read every line. Wiff leads with the most salient behavior, keeps routine edits out of the way, and puts what smells off where you will catch it.
+
 ## Start
 
 Build with Go 1.24+ and Git. Install [Codex](https://developers.openai.com/codex/noninteractive/) with a ChatGPT login, [Claude Code](https://code.claude.com/docs/en/cli-reference) with a Claude.ai login, or both. Wiff uses the official command-line clients. It has no API key setting.
@@ -11,6 +13,8 @@ mkdir -p ~/.local/bin
 go build -trimpath -o ~/.local/bin/wiff .
 wiff --doctor
 ```
+
+With [just](https://github.com/casey/just), `just install` does the same. Set `WIFF_BIN_DIR` to install elsewhere. Run `just` to list the other recipes.
 
 Run these from the repo you want to review. Put flags before the revision.
 
@@ -72,6 +76,15 @@ Use a trusted, already-local Docker image containing the dependencies and standa
 - The [agent skill](skills/wiff/SKILL.md) is optional. The [review guide](guide.md) is embedded in the binary. Rebuild after changing it.
 
 ## Development
+
+```sh
+just check                  # gofmt check, go vet, go test -race
+just test-docker            # sandbox tests, default image alpine:3.21
+just eval claude            # live evaluation
+just run -i main...HEAD     # build and run from the repo
+```
+
+Without just, the equivalents are:
 
 ```sh
 go test -race ./...
