@@ -63,7 +63,7 @@ func TestLiveReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	terminal(os.Stdout, report, false, false)
+	console{Writer: os.Stdout}.review(report, nil, false)
 	idx := indexHunks(report)
 	for _, g := range report.Groups {
 		for _, f := range g.Findings {

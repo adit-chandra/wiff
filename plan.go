@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -74,7 +73,7 @@ func planWork(ctx context.Context, c Client, dir string, in Input) ([]investigat
 	if count == 1 {
 		return []investigation{{"", in.Hunks}}, nil
 	}
-	fmt.Fprintln(os.Stderr, "wiff  planning investigations ·", c.Name)
+	progress("plan", c.Name+" · "+quantity(len(in.Hunks), "hunk"))
 	limit := count * 2
 	p := guide + "\n" + background(in) + fmt.Sprintf(`
 Override the output format for planning. Read catalog.txt and inspect relevant changes. Divide the work by behavior or contract, keeping implementation, callers and tests together across files. Give each area a short focus and IDs. Include every ID from H1 through H%d exactly once. You may use inclusive ranges like H1-H7. Aim for %d areas, at most %d. Prefer up to 80 hunks per area. No review yet.`, len(in.Hunks), count, limit)

@@ -238,7 +238,7 @@ func synthesize(ctx context.Context, c Client, dir string, in Input, parts []Rev
 		return Review{}, err
 	}
 	p := guide + "\n" + background(in) + "Override the review output format for synthesis. Read groups.json and catalog.txt. Trace interactions across groups. Return a single headline under 30 words that names the most important behavior or concern. Supply every group ID (G1 etc.) exactly once in order of review priority. Cross-check claims against the entire change. Fix mistakes and conflicting or redundant statements in corrections. For each affected group give its ID and the complete replacement title, explanation, findings and questions. Preserve valid findings and use only that group's hunk IDs for finding evidence. Use [] for corrections if none. Do not use internal group IDs in prose or include a changelog. Avoid unnecessary questions."
-	fmt.Fprintln(os.Stderr, "wiff  synthesizing ·", c.Name)
+	progress("synthesis", c.Name+" · "+quantity(len(parts), "review"))
 	var err error
 	for range 3 {
 		var o Overview
@@ -313,7 +313,7 @@ func review(ctx context.Context, o options, dir string, in Input, clients []Clie
 				if draft != nil {
 					stage = "audit"
 				}
-				fmt.Fprintf(os.Stderr, "wiff  %s %d/%d · %s · %d hunks\n", stage, i+1, len(hs), c.Name, len(group.hunks))
+				progress(stage, fmt.Sprintf("%d/%d · %s · %s", i+1, len(hs), c.Name, quantity(len(group.hunks), "hunk")))
 				res, err := analyze(ctx, c, dir, in, group, draft)
 				if err != nil {
 					once.Do(func() { fail = err; cancel() })
@@ -362,19 +362,23 @@ func ask(ctx context.Context, c Client, dir string, r Report, q string, history 
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintln(&b, a.Answer, "["+strings.Join(a.Evidence, ", ")+"]")
+	out := output(os.Stdout)
+	out.Writer = &b
+	out.paragraph(out.paint("1;36", "Answer  "), clean(a.Answer))
+	if len(a.Evidence) > 0 {
+		fmt.Fprintln(out, out.paint("2", "Evidence  "+strings.Join(a.Evidence, "  ")))
+	}
 	for _, ref := range a.Citations {
 		text, err := excerpt(dir, ref)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(&b, ref)
-		fmt.Fprintln(&b, text)
+		out.citation(ref, text)
 	}
 	*history = append(*history, exchange{q, a})
 	if len(*history) > 4 {
 		*history = (*history)[1:]
 	}
-	fmt.Print(clean(b.String()))
+	fmt.Print(b.String())
 	return nil
 }

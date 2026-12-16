@@ -6,12 +6,16 @@ bin_dir := env("WIFF_BIN_DIR", home_directory() / ".local/bin")
 default:
     @just --list --unsorted
 
+# Bundle Pierre and the syntax grammars for an offline review
+renderer:
+    go generate ./...
+
 # Build ./wiff in the repo
-build:
+build: renderer
     go build -trimpath -o wiff .
 
 # Install wiff into $WIFF_BIN_DIR (default ~/.local/bin) and check the providers
-install:
+install: renderer
     mkdir -p "{{ bin_dir }}"
     go build -trimpath -o "{{ bin_dir }}/wiff" .
     "{{ bin_dir }}/wiff" --doctor
@@ -29,7 +33,7 @@ run *args: build
     ./wiff {{ args }}
 
 # Run unit tests with the race detector
-test *args:
+test *args: renderer
     go test -race ./... {{ args }}
 
 # Run go vet
@@ -57,4 +61,4 @@ eval provider="claude":
 
 # Remove build output
 clean:
-    rm -f wiff
+    rm -f wiff renderer/bundle.mjs

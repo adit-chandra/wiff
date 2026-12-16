@@ -1,6 +1,28 @@
-{{define "diff"}}<pre>{{range lines .}}<span class="{{kind .}}">{{.}}
-</span>{{end}}</pre>{{end}}
-{{define "hunk"}}<div class="file" id="{{.ID}}"><b>{{.ID}}</b> {{clean .File}}</div>{{template "diff" .Text}}{{end}}
+{{define "tokens"}}{{range .Tokens}}<span{{if .Changed}} class="edit"{{end}}{{if .Light}} style="color:#{{.Light}}"{{end}}>{{.Text}}</span>{{end}}{{end}}
+{{define "raw"}}{{range lines .}}<span class="{{kind .}}">{{.}}
+</span>{{end}}{{end}}
+{{define "original"}}<pre class="patch">{{range original .}}{{if .Raw}}{{template "raw" .Raw}}{{end}}{{range .View.Rows}}{{if .Sign}}<span class="{{kind .Sign}}">{{.Sign}}{{template "tokens" .}}
+</span>{{else}}<span class="meta">{{.Meta}}
+</span>{{end}}{{end}}{{end}}</pre>{{end}}
+{{define "hunk"}}
+{{$v := view .ID}}
+<div class="hunk" id="{{.ID}}">
+  <div class="file">
+    <a href="#{{.ID}}">{{.ID}}</a>
+    <b>{{if $v.Name}}{{$v.Name}}{{else}}{{clean .File}}{{end}}</b>
+    {{if $v.Rows}}<span class="stats"><span>+{{$v.Adds}}</span> <span>−{{$v.Dels}}</span></span>{{end}}
+  </div>
+  {{if $v.Rows}}
+  <div class="code" style="--digits:{{$v.Width}}ch">
+    {{range $v.Rows}}
+      {{if .Sign}}
+      <div class="row {{kind .Sign}}"><span class="num">{{number .Old}}</span><span class="num">{{number .New}}</span><span class="sign">{{.Sign}}</span><code>{{template "tokens" .}}</code></div>
+      {{else}}<div class="meta">{{.Meta}}</div>{{end}}
+    {{end}}
+  </div>
+  {{else}}<pre class="patch">{{template "raw" .Text}}</pre>{{end}}
+</div>
+{{end}}
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -9,21 +31,33 @@
 <title>Wiff · {{.Headline}}</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#faf9f4;color:#202c2a;font:16px/1.55 system-ui;overflow-wrap:anywhere}
-header{background:#153b34;color:white}header div,main{max-width:1100px;margin:auto;padding:22px}
-header div{display:flex;align-items:center;gap:24px;flex-wrap:wrap;padding-block:12px}header strong{font:italic bold 29px Georgia;letter-spacing:-1px;margin-right:auto}header a{color:#fff}
+header{background:#153b34;color:white}header div,main{max-width:1180px;margin:auto;padding:22px}
+header div{display:flex;align-items:center;gap:8px 22px;flex-wrap:wrap;padding-block:12px}header strong{font:italic bold 29px Georgia;letter-spacing:-1px;margin-right:auto}header a{color:#fff}
 a,summary{color:#096956;cursor:pointer;text-decoration:none}a:hover,summary:hover{text-decoration:underline}
 main{display:grid;grid-template-columns:210px minmax(0,1fr);gap:30px}nav{position:sticky;top:20px;align-self:start;max-height:90vh;overflow:auto;font-size:14px}
-nav a{display:block;padding:9px 0;border-bottom:1px solid #dbdfd9}small,.file,footer{font:13px/1.5 ui-monospace,monospace;color:#446359}
-h1,h2{font:normal 31px/1.15 Georgia;margin:16px 0}h2{font-size:27px}p{max-width:77ch}article,section{scroll-margin:20px;border-top:1px solid #cad3cc;margin-top:24px;padding-top:8px}
-.file{margin-top:18px}.file b{color:#0c735c}pre{background:white;overflow:auto;border:1px solid #d5ddd7;border-radius:6px;margin:6px 0 14px;font:13px/1.56 ui-monospace,Menlo,monospace;tab-size:4}
-pre span{display:block;min-width:100%;width:max-content;padding:0 10px}pre:empty{display:none}.add{background:#e1f4e6;color:#125233}.del{background:#fce7e2;color:#862d24}.meta{color:#365678;background:#eaf0f5}
+nav a{display:block;padding:9px 0;border-bottom:1px solid #dbdfd9}small,footer{font:13px/1.5 ui-monospace,monospace;color:#446359}
+h1,h2{text-wrap:balance;font:normal 31px/1.15 Georgia;margin:16px 0}h2{font-size:27px}p{max-width:77ch}article,section{scroll-margin:20px;border-top:1px solid #cad3cc;margin-top:24px;padding-top:8px}
+pre,.hunk{background:white;overflow:auto;border:1px solid #d5ddd7;border-radius:8px;margin:16px 0;font:13px/1.65 ui-monospace,Menlo,monospace;tab-size:4}
+pre{padding:8px 12px}pre.patch{padding-inline:0}pre.patch>span{display:block;min-width:100%;width:max-content;padding:0 12px}pre:empty{display:none}
+.hunk{scroll-margin-top:16px}.hunk:target{outline:2px solid #138270;outline-offset:2px}
+.file{display:flex;align-items:baseline;gap:12px;padding:9px 14px;background:#f3f6f3;border-bottom:1px solid #d5ddd7}
+.file a{font-weight:700}.file b{font-weight:600}.stats{margin-left:auto;white-space:nowrap}
+.stats span:first-child,.add .sign{color:#147345}.stats span:last-child,.del .sign{color:#ad3030}
+.hunk pre{margin:0;border:0;border-radius:0}
+.code{padding-bottom:6px}.row{display:grid;grid-template-columns:repeat(2,calc(var(--digits) + 16px)) 3ch minmax(0,1fr)}
+.num,.sign{user-select:none;text-align:center;color:#6b7772}.num{text-align:right;padding-right:6px;font-size:12px;line-height:1.8}
+.row code{font:inherit;white-space:pre-wrap;white-space:break-spaces;padding-right:10px}.row:hover .num{color:#172a23}
+.add{background:#e4f9eb}.del{background:#ffebe9}.add .edit{background:#adf0c1}.del .edit{background:#ffc1bd}
+.add .num{background:#d3f4de;color:#316847}.del .num{background:#ffdbd8;color:#94403d}
+.meta{color:#536579;background:#f1f5f9}.code .meta{padding:3px 14px;white-space:pre-wrap}
 details{margin:10px 0}aside{padding:12px 16px;border-left:3px solid #bb752c;background:#fff1d9;margin:12px 0}.high{border-color:#b53826;background:#ffe5e0}
-summary{font-weight:500}footer{margin-top:28px}.file:target{background:#ffe39a}summary small{margin-left:8px}
-@media(max-width:760px){main{display:block;padding:15px}nav{position:static;max-height:none;margin-bottom:20px}h1{font-size:29px}}
+summary{font-weight:500}footer{margin-top:28px}summary small{margin-left:8px}
+@media(max-width:760px){main{display:block;padding:15px}nav{position:static;max-height:none;margin-bottom:20px}h1{font-size:27px}header div{gap:12px;font-size:14px;padding:10px 15px}
+.hunk{font-size:12px}.file{gap:8px;padding:8px 10px}.num{font-size:11px}.row{grid-template-columns:repeat(2,calc(var(--digits) + 9px)) 2ch minmax(0,1fr)}.num{padding-right:3px}}
 </style>
 <header><div><strong>wiff</strong><a href="#review">Review</a><a href="#changes">All hunks</a><a href="#original">Original diff</a></div></header>
-<main><nav><small>READING ORDER</small>{{range $i,$g:=.Groups}}<a href="#g{{$i}}">{{inc $i}}. {{clean $g.Title}}</a>{{end}}</nav>
-<div id="review"><small>{{len .Hunks}} hunks · {{.Findings}} concerns · {{.Unresolved}} unresolved</small>
+<main><nav><small>Reading order</small>{{range $i,$g:=.Groups}}<a href="#g{{$i}}">{{inc $i}}. {{clean $g.Title}}</a>{{end}}</nav>
+<div id="review"><small>{{quantity (len .Hunks) "hunk"}} · {{quantity .Findings "concern"}} · {{.Unresolved}} unresolved</small>
 <h1>{{.Headline}}</h1><small>{{.By}}</small>
 {{if .More}}<details><summary>More context</summary><p style="white-space:pre-wrap">{{.More}}</p></details>{{end}}
 {{if .Base}}<details><summary>Revisions and history</summary><small>Base {{.Base}}<br>Head {{.Head}}</small><pre>{{clean .History}}</pre></details>{{end}}
@@ -39,6 +73,6 @@ summary{font-weight:500}footer{margin-top:28px}.file:target{background:#ffe39a}s
 {{if .Supporting}}<details><summary>Supporting evidence <small>{{join .Supporting " "}}</small></summary>{{range .Supporting}}{{template "hunk" get .}}{{end}}</details>{{end}}
 {{if .Mechanical}}<details><summary>Mechanical changes <small>{{join .Mechanical " "}}</small></summary>{{range .Mechanical}}{{template "hunk" get .}}{{end}}</details>{{end}}
 </article>{{end}}
-<section id="changes"><h2>All hunks</h2>{{range .Hunks}}<div><a href="#{{.ID}}">{{.ID}} · {{clean .File}}</a> <small>{{clean .Header}}</small></div>{{end}}</section>
-<section id="original"><h2>Original diff</h2>{{template "diff" .Diff}}</section>
+<section id="changes"><h2>All hunks</h2>{{range .Hunks}}<div><a href="#{{.ID}}">{{.ID}} · {{with (view .ID).Name}}{{.}}{{else}}{{clean .File}}{{end}}</a> <small>{{clean .Header}}</small></div>{{end}}</section>
+<section id="original"><h2>Original diff</h2>{{template "original" .Input}}</section>
 <footer>Wiff · Explanations are model judgments. All hunk assignments and source ranges were checked against the supplied input.</footer></div></main></html>

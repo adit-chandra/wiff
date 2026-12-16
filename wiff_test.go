@@ -231,7 +231,7 @@ func TestRender(t *testing.T) {
 	code := "+</pre><script>alert(1)</script>\n"
 	r := Report{Input: Input{Diff: code, Hunks: []Hunk{{ID: "H1", Text: code}}}, Review: valid()}
 	var b bytes.Buffer
-	if e := htmlReport(&b, r); e != nil {
+	if e := htmlReport(&b, r, nil); e != nil {
 		t.Fatal(e)
 	}
 	if strings.Contains(b.String(), "<script>") || !strings.Contains(b.String(), "&lt;script&gt;") {
@@ -239,7 +239,7 @@ func TestRender(t *testing.T) {
 	}
 	b.Reset()
 	r.Summary = "hi\x1b[0m"
-	terminal(&b, r, false, false)
+	console{Writer: &b}.review(r, nil, false)
 	if strings.Contains(b.String(), "\x1b") || !strings.Contains(b.String(), code) {
 		t.Fatal(b.String())
 	}

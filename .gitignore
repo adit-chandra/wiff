@@ -1,2 +1,4 @@
 /wiff
 *.wiff.html
+/renderer/node_modules/
+/renderer/bundle.mjs

@@ -6,15 +6,18 @@ The name is the point: a review should let you smell the changes that matter bef
 
 ## Start
 
-Build with Go 1.24+ and Git. Install [Codex](https://developers.openai.com/codex/noninteractive/) with a ChatGPT login, [Claude Code](https://code.claude.com/docs/en/cli-reference) with a Claude.ai login, or both. Wiff uses the official command-line clients. It has no API key setting.
+Build with Go 1.24+, Git and [Bun](https://bun.sh/) for the diff renderer. Install [Codex](https://developers.openai.com/codex/noninteractive/) with a ChatGPT login, [Claude Code](https://code.claude.com/docs/en/cli-reference) with a Claude.ai login, or both. Wiff uses the official command-line clients. It has no API key setting.
 
 ```sh
 mkdir -p ~/.local/bin
+go generate ./...
 go build -trimpath -o ~/.local/bin/wiff .
 wiff --doctor
 ```
 
 With [just](https://github.com/casey/just), `just install` does the same. Set `WIFF_BIN_DIR` to install elsewhere. Run `just` to list the other recipes.
+
+`go generate` bundles [Pierre Diffs](https://diffs.com/) and its syntax grammars for embedding in the Go binary. At review time Wiff runs the bundle locally with Node.js 22+ or, if Node is absent, Bun. No packages are fetched during a review. A Go-only build without the bundle or a machine without a runtime can still display plain diffs.
 
 Run these from the repo you want to review. Put flags before the revision.
 
@@ -51,7 +54,9 @@ For large changes the first client plans investigations by behavior, so a caller
 
 Primary evidence and unresolved changes appear inline. Supporting work and mechanical repetition stay available by ID and expand in the standalone HTML report. Use `--full` to append the original patch in the terminal. In `-i`, enter a hunk ID, `/diff`, `/quit`, or a question. Follow-ups use the first client, the same snapshots, and up to four previous exchanges. Questions require a hunk or a valid source range.
 
-JSON includes revisions, patch, hunks, groups, findings, source excerpts, clients and any test results. For example, to list concerns and their evidence IDs:
+Color terminals and HTML reports show unified diffs with old and new line numbers, syntax colors and highlights on changed words. Wiff checks the rendered lines against each original hunk and falls back to the source text if they differ. Use `NO_COLOR=1` for plain terminal output. Redirecting `--show` also prints the original hunk without styling.
+
+Progress and errors go to stderr. `--json` writes one indented report to stdout with revisions, patch, hunks, groups, findings, source excerpts, clients and any test results. To list concerns and their evidence IDs, run
 
 ```sh
 jq '.groups[].findings[] | {severity, concern, evidence}' review.json
@@ -78,15 +83,16 @@ Use a trusted, already-local Docker image containing the dependencies and standa
 ## Development
 
 ```sh
-just check                  # gofmt check, go vet, go test -race
+just check                  # gofmt check, go vet, bundle renderer, go test -race
 just test-docker            # sandbox tests, default image alpine:3.21
 just eval claude            # live evaluation
 just run -i main...HEAD     # build and run from the repo
 ```
 
-Without just, the equivalents are:
+Without just, run the following commands to include the renderer tests.
 
 ```sh
+go generate ./...
 go test -race ./...
 go vet ./...
 WIFF_TEST_IMAGE=alpine:3.21 go test -count=1 -run 'TestSandbox|TestBehavior'

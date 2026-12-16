@@ -1,0 +1,10 @@
+{
+  "name": "wiff-renderer",
+  "private": true,
+  "scripts": {
+    "build": "bun build pierre.mjs --target=node --minify --outfile bundle.mjs"
+  },
+  "dependencies": {
+    "@pierre/diffs": "1.7.3"
+  }
+}

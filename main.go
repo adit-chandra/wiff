@@ -7,11 +7,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 )
@@ -26,13 +26,8 @@ type options struct {
 func parse(args []string) (options, error) {
 	o := options{}
 	f := flag.NewFlagSet("wiff", flag.ContinueOnError)
-	f.Usage = func() {
-		fmt.Fprintln(f.Output(), `wiff [flags] [revision | base..head | main...HEAD]
-  wiff                          review HEAD against its first parent
-  wiff --provider both -staged   review with Codex, audit with Claude
-  git diff | wiff                review a patch without repository access`)
-		f.PrintDefaults()
-	}
+	f.SetOutput(io.Discard) // Print each error just once, through the same console as runtime errors.
+	f.Usage = func() {}
 	f.StringVar(&o.provider, "provider", os.Getenv("WIFF_PROVIDER"), "auto, codex, claude, or both")
 	f.StringVar(&o.model, "model", "", "review model (default from provider)")
 	f.StringVar(&o.auditModel, "audit-model", "", "audit model (default from auditor)")
@@ -44,7 +39,7 @@ func parse(args []string) (options, error) {
 	f.BoolVar(&o.noCache, "no-cache", false, "disable cache reads and writes")
 	f.BoolVar(&o.full, "full", false, "include the full original diff")
 	f.StringVar(&o.show, "show", "", "print one original hunk, e.g. H3 (offline)")
-	f.BoolVar(&o.json, "json", false, "print the full report as JSON")
+	f.BoolVar(&o.json, "json", false, "print the full report as indented JSON")
 	f.StringVar(&o.html, "html", "", "save a standalone HTML review to a new file")
 	f.StringVar(&o.context, "context", "", "PR description or issue context text file")
 	f.StringVar(&o.ask, "ask", "", "answer a follow-up question about the review")
@@ -54,6 +49,9 @@ func parse(args []string) (options, error) {
 	f.StringVar(&o.test, "test", "", "test command to run in Docker on both snapshots")
 	f.StringVar(&o.image, "image", "", "local Docker image for --test (requires sh)")
 	if err := f.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			output(os.Stderr).usage(f)
+		}
 		return o, err
 	}
 	if o.provider == "" {
@@ -98,12 +96,12 @@ func providers(ctx context.Context, o options, tmp string) ([]Client, error) {
 		if err != nil {
 			problems = append(problems, err)
 			if o.doctor {
-				fmt.Println(name, err)
+				output(os.Stdout).status("error", name+" · "+err.Error())
 			}
 			continue
 		}
 		if o.doctor {
-			fmt.Println(c.Version, "· signed in via", map[string]string{"codex": "ChatGPT", "claude": "Claude.ai"}[name])
+			output(os.Stdout).status("ready", c.Version+" · signed in via "+map[string]string{"codex": "ChatGPT", "claude": "Claude.ai"}[name])
 		}
 		result = append(result, c)
 		if !o.doctor && o.provider == "auto" {
@@ -210,8 +208,27 @@ func run(ctx context.Context, o options) error {
 	if err != nil {
 		return err
 	}
+	renderDiffs := func(hunks []Hunk) diffViews {
+		views, err := highlight(ctx, tmp, hunks)
+		if err != nil {
+			progress("warning", "Using plain diffs · "+err.Error())
+		}
+		return views
+	}
 	if o.show != "" {
-		return show(in, o.show)
+		out := output(os.Stdout)
+		for _, h := range in.Hunks {
+			if h.ID != o.show {
+				continue
+			}
+			var views diffViews
+			if out.color {
+				views = renderDiffs([]Hunk{h})
+			}
+			out.hunk(h, views[h.ID], "")
+			return nil
+		}
+		return fmt.Errorf("unknown hunk %s", o.show)
 	}
 	clients, err := providers(deadline, o, tmp)
 	if err != nil {
@@ -226,7 +243,7 @@ func run(ctx context.Context, o options) error {
 	if saved, ok := load(key); ok && in.citedFiles(r, tmp, saved) == nil {
 		if excerpts, e := validate(saved, in.Hunks, tmp); e == nil {
 			report = Report{in, saved, excerpts, clients, "cached"}
-			fmt.Fprintln(os.Stderr, "wiff  cached")
+			progress("cached", "Reusing saved review")
 		}
 	}
 	if report.Summary == "" || o.ask != "" || o.interactive {
@@ -254,18 +271,27 @@ func run(ctx context.Context, o options) error {
 			return err
 		}
 		if err = store(key, report.Review); err != nil {
-			fmt.Fprintln(os.Stderr, "wiff  cache write failed", err)
+			progress("warning", "Could not save review · "+err.Error())
 		}
 	}
+	out := output(os.Stdout)
+	var views diffViews
+	if o.html != "" || !o.json && out.color {
+		hunks := in.Hunks
+		if o.html == "" && !o.full && !o.interactive {
+			hunks = inlineEvidence(report)
+		}
+		views = renderDiffs(hunks)
+	}
 	if o.html != "" {
-		if err = writeHTML(o.html, report); err != nil {
+		if err = writeHTML(o.html, report, views); err != nil {
 			return err
 		}
 	}
 	if o.json {
-		return json.NewEncoder(os.Stdout).Encode(report)
+		return jsonReport(os.Stdout, report)
 	}
-	render(report, o.full)
+	out.review(report, views, o.full)
 	if o.ask == "" && !o.interactive {
 		return nil
 	}
@@ -285,24 +311,27 @@ func run(ctx context.Context, o options) error {
 	}
 	if o.interactive {
 		s := bufio.NewScanner(os.Stdin)
+		prompt := output(os.Stderr)
+		idx := indexHunks(report)
 		for {
-			fmt.Fprint(os.Stderr, "wiff [Hn, /diff, /quit, or ask] › ")
+			fmt.Fprint(prompt, "\n", prompt.paint("1;36", "wiff"), prompt.paint("2", "  Hn · /diff · /quit · ask a question"), " › ")
 			if !s.Scan() {
 				return s.Err()
 			}
 			q := strings.TrimSpace(s.Text())
+			out = output(os.Stdout)
 			switch {
 			case q == "":
 				continue
 			case q == "/quit":
 				return nil
 			case q == "/diff":
-				fmt.Println(clean(in.Diff))
-			case slices.ContainsFunc(in.Hunks, func(h Hunk) bool { return h.ID == q }):
-				_ = show(in, q)
+				out.original(in, views)
+			case idx[q].ID != "":
+				out.hunk(idx[q], views[q], "")
 			default:
 				if err = question(q); err != nil {
-					fmt.Fprintln(os.Stderr, err)
+					progress("error", err.Error())
 				}
 			}
 			if ctx.Err() != nil {
@@ -324,7 +353,7 @@ func main() {
 		cancel()
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "wiff:", err)
+		progress("error", err.Error())
 		os.Exit(1)
 	}
 }
