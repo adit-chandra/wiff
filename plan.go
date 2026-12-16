@@ -80,7 +80,7 @@ Override the output format for planning. Read catalog.txt and inspect relevant c
 	var err error
 	for range 3 {
 		var plan Plan
-		if err = c.infer(ctx, dir, p, &plan); err != nil {
+		if err = c.infer(ctx, dir, "plan", p, &plan, err); err != nil {
 			return nil, err
 		}
 		var jobs []investigation

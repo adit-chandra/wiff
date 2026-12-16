@@ -42,8 +42,12 @@ func (c console) paint(code, text string) string {
 
 // Keep wrapped text aligned with the first word, even with styled labels.
 func (c console) paragraph(prefix, text string) {
+	text = ansi.Wordwrap(text, min(c.width, 100)-ansi.StringWidth(prefix), "")
+	c.aligned(prefix, text)
+}
+
+func (c console) aligned(prefix, text string) {
 	indent := ansi.StringWidth(prefix)
-	text = ansi.Wordwrap(text, min(c.width, 100)-indent, "")
 	fmt.Fprintln(c, prefix+strings.ReplaceAll(text, "\n", "\n"+strings.Repeat(" ", indent)))
 }
 

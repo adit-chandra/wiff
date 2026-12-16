@@ -25,6 +25,7 @@ Run these from the repo you want to review. Put flags before the revision.
 wiff HEAD                                    # latest commit vs first parent
 wiff --provider claude --staged              # HEAD vs index
 wiff --provider codex -w                     # index vs tracked working files
+wiff --verbose --no-cache HEAD               # watch a fresh review as it runs
 wiff --provider both --html review.wiff.html main...HEAD
 wiff -i main...HEAD                          # explore interactively
 wiff --ask 'Which tests would fail before this?' HEAD
@@ -56,7 +57,9 @@ Primary evidence and unresolved changes appear inline. Supporting work and mecha
 
 Color terminals and HTML reports show unified diffs with old and new line numbers, syntax colors and highlights on changed words. Wiff checks the rendered lines against each original hunk and falls back to the source text if they differ. Use `NO_COLOR=1` for plain terminal output. Redirecting `--show` also prints the original hunk without styling.
 
-Progress and errors go to stderr. `--json` writes one indented report to stdout with revisions, patch, hunks, groups, findings, source excerpts, clients and any test results. To list concerns and their evidence IDs, run
+Progress and errors go to stderr. Add `--verbose` to follow agent messages, commands, file reads, searches, and validation retries as they happen. Each event identifies the provider and stage, including the job number for parallel reviews. Tool output previews show up to three lines and may include sensitive source. Wiff doesn't cache the transcript. Use `--no-cache` to watch a fresh run.
+
+`--json` writes one indented report to stdout with revisions, patch, hunks, groups, findings, source excerpts, clients and any test results. To list concerns and their evidence IDs, run
 
 ```sh
 jq '.groups[].findings[] | {severity, concern, evidence}' review.json

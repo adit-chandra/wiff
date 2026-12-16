@@ -17,10 +17,10 @@ import (
 )
 
 type options struct {
-	rev, provider, model, auditModel, context, html, ask, show, image, test string
-	work, staged, stdin, noCache, full, json, interactive, doctor, fast     bool
-	jobs                                                                    int
-	timeout                                                                 time.Duration
+	rev, provider, model, auditModel, context, html, ask, show, image, test      string
+	work, staged, stdin, noCache, full, json, interactive, doctor, fast, verbose bool
+	jobs                                                                         int
+	timeout                                                                      time.Duration
 }
 
 func parse(args []string) (options, error) {
@@ -32,6 +32,7 @@ func parse(args []string) (options, error) {
 	f.StringVar(&o.model, "model", "", "review model (default from provider)")
 	f.StringVar(&o.auditModel, "audit-model", "", "audit model (default from auditor)")
 	f.BoolVar(&o.fast, "fast", false, "single pass, skip independent audit")
+	f.BoolVar(&o.verbose, "verbose", false, "stream agent messages and tool activity to stderr")
 	f.BoolVar(&o.doctor, "doctor", false, "check Codex and Claude sign-in")
 	f.BoolVar(&o.work, "w", false, "unstaged tracked changes")
 	f.BoolVar(&o.staged, "staged", false, "staged changes")
@@ -103,6 +104,7 @@ func providers(ctx context.Context, o options, tmp string) ([]Client, error) {
 		if o.doctor {
 			output(os.Stdout).status("ready", c.Version+" · signed in via "+map[string]string{"codex": "ChatGPT", "claude": "Claude.ai"}[name])
 		}
+		c.verbose = o.verbose
 		result = append(result, c)
 		if !o.doctor && o.provider == "auto" {
 			break

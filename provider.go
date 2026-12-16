@@ -22,6 +22,7 @@ type Client struct {
 	Name    string `json:"name"`
 	Model   string `json:"model,omitempty"`
 	Version string `json:"version"`
+	verbose bool
 }
 
 func cleanEnv() []string {
@@ -106,7 +107,7 @@ func encode(v any) []byte {
 	return b
 }
 
-func (c Client) infer(ctx context.Context, dir, prompt string, target any) error {
+func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any, repair error) error {
 	tmp, err := os.MkdirTemp("", "wiff-output-")
 	if err != nil {
 		return err
@@ -121,8 +122,16 @@ func (c Client) infer(ctx context.Context, dir, prompt string, target any) error
 			return err
 		}
 		args = []string{"--no-daemon", "exec", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--output-schema", file, "--output-last-message", last}
+		if c.verbose {
+			args = append(args, "--json")
+		}
 	} else {
-		args = []string{"-p", "--safe-mode", "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--output-format", "json", "--json-schema", string(spec)}
+		args = []string{"-p", "--safe-mode", "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--json-schema", string(spec)}
+		if c.verbose {
+			args = append(args, "--output-format", "stream-json", "--verbose")
+		} else {
+			args = append(args, "--output-format", "json")
+		}
 	}
 	if c.Model != "" {
 		args = append(args, "--model", c.Model)
@@ -134,13 +143,29 @@ func (c Client) infer(ctx context.Context, dir, prompt string, target any) error
 	cmd.Stdin = strings.NewReader(prompt)
 	var stderr tail
 	cmd.Stderr = &stderr
-	b, err := cmd.Output()
+	var b []byte
+	var stream transcript
+	start := time.Now()
+	if c.verbose {
+		stream = transcript{out: output(os.Stderr), provider: c.Name, stage: stage, dir: dir}
+		if repair != nil {
+			stream.print("repair", repair.Error())
+		}
+		cmd.Stdout = &stream
+		err = cmd.Run()
+		stream.event(stream.pending)
+		b = stream.result
+	} else {
+		b, err = cmd.Output()
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		msg := string(stderr)
-		if len(msg) == 0 {
+		if msg == "" && c.verbose {
+			msg = stream.failure
+		} else if msg == "" {
 			msg = string(b)
 		}
 		if len(msg) > 800 {
@@ -166,6 +191,9 @@ func (c Client) infer(ctx context.Context, dir, prompt string, target any) error
 	}
 	if err = dec.Decode(target); err != nil {
 		return fmt.Errorf("%s review: %w", c.Name, err)
+	}
+	if c.verbose {
+		stream.done(target, time.Since(start))
 	}
 	return nil
 }

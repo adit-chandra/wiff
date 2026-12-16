@@ -175,7 +175,7 @@ func TestProviderEnvironment(t *testing.T) {
 	}
 }
 
-func TestCLI(t *testing.T) {
+func fakeProviders(t *testing.T) string {
 	repoFixture(t)
 	tmp := t.TempDir()
 	t.Setenv("PATH", tmp+":"+os.Getenv("PATH"))
@@ -197,15 +197,35 @@ echo "${0##*/}" >> "${0%/*}/calls"
 FAKE=$(cat "${0%/*}/fake")
 case "$0" in
  *codex)
+ case " $* " in
+  *" --json "*)
+   echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checking imports."}}'
+   if [ ! -e "${0%/*}/retry" ]; then
+     touch "${0%/*}/retry"
+     FAKE='{"summary":"Incomplete","groups":[]}'
+   fi;;
+ esac
  while [ "$1" != "--output-last-message" ];do shift;done
  printf '%s' "$FAKE" > "$2";;
- *claude) printf '{"type":"result","structured_output":%s}' "$FAKE";;
+ *claude)
+ case " $* " in
+  *" --output-format stream-json --verbose "*)
+   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"head/app.py"}}]}}';;
+  *" --output-format json "*) ;;
+  *) exit 3;;
+ esac
+ printf '{"type":"result","structured_output":%s}' "$FAKE";;
 esac
 `)
 		if e := os.Chmod(path, 0700); e != nil {
 			t.Fatal(e)
 		}
 	}
+	return marker
+}
+
+func TestCLI(t *testing.T) {
+	marker := fakeProviders(t)
 	o := options{rev: "HEAD", provider: "both", jobs: 1, timeout: time.Minute}
 	for range 2 {
 		if err := run(t.Context(), o); err != nil {

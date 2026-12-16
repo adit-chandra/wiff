@@ -183,7 +183,7 @@ func request(in Input, hs []Hunk) string {
 	return p
 }
 
-func analyze(ctx context.Context, c Client, dir string, in Input, job investigation, prior *Review) (Review, error) {
+func analyze(ctx context.Context, c Client, dir, stage string, in Input, job investigation, prior *Review) (Review, error) {
 	hs := job.hunks
 	base := request(in, hs)
 	if job.focus != "" {
@@ -196,7 +196,7 @@ func analyze(ctx context.Context, c Client, dir string, in Input, job investigat
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		var result Review
-		if err = c.infer(ctx, dir, p, &result); err != nil {
+		if err = c.infer(ctx, dir, stage, p, &result, err); err != nil {
 			return Review{}, err
 		}
 		if _, err = validate(result, hs, dir); err == nil {
@@ -242,7 +242,7 @@ func synthesize(ctx context.Context, c Client, dir string, in Input, parts []Rev
 	var err error
 	for range 3 {
 		var o Overview
-		if err = c.infer(ctx, dir, p, &o); err != nil {
+		if err = c.infer(ctx, dir, "synthesis", p, &o, err); err != nil {
 			return Review{}, err
 		}
 		var r Review
@@ -313,8 +313,9 @@ func review(ctx context.Context, o options, dir string, in Input, clients []Clie
 				if draft != nil {
 					stage = "audit"
 				}
-				progress(stage, fmt.Sprintf("%d/%d · %s · %s", i+1, len(hs), c.Name, quantity(len(group.hunks), "hunk")))
-				res, err := analyze(ctx, c, dir, in, group, draft)
+				job := fmt.Sprintf("%d/%d", i+1, len(hs))
+				progress(stage, job+" · "+c.Name+" · "+quantity(len(group.hunks), "hunk"))
+				res, err := analyze(ctx, c, dir, stage+" "+job, in, group, draft)
 				if err != nil {
 					once.Do(func() { fail = err; cancel() })
 					return
@@ -350,7 +351,7 @@ type exchange struct {
 func ask(ctx context.Context, c Client, dir string, r Report, q string, history *[]exchange) error {
 	p := guide + "\n" + background(r.Input) + "Override the review format. Answer this follow-up using the snapshots, review.json and changes/. Give exact evidence hunk IDs and optional source citations. State uncertainty. Previous exchanges and question data follow.\n" + string(encode(*history)) + "\n" + q
 	var a Answer
-	if err := c.infer(ctx, dir, p, &a); err != nil {
+	if err := c.infer(ctx, dir, "ask", p, &a, nil); err != nil {
 		return err
 	}
 	if len(a.Evidence)+len(a.Citations) == 0 || strings.TrimSpace(a.Answer) == "" {
