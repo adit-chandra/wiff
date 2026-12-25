@@ -4,11 +4,15 @@ Get a wiff of what changed. Wiff walks you through a Git change by behavior, sho
 
 The name is the point: a review should let you smell the changes that matter before you read every line. Wiff leads with the most salient behavior, keeps routine edits out of the way, and puts what smells off where you will catch it.
 
+![A Wiff report on a small demo change. It explains the new pagination, then flags an export that never ends and a test that cannot catch it.](docs/review.png)
+
 ## Start
 
-Build with Go 1.24+, Git and [Bun](https://bun.sh/) for the diff renderer. Install and sign in to [Codex](https://developers.openai.com/codex/noninteractive/), [Claude Code](https://code.claude.com/docs/en/cli-reference), or both. Wiff runs these official command-line clients with whichever sign-in you have set up. See [Sign-in and billing](#sign-in-and-billing).
+Clone this repository and build with Go 1.24+, Git and [Bun](https://bun.sh/) for the diff renderer. Install and sign in to [Codex](https://developers.openai.com/codex/noninteractive/), [Claude Code](https://code.claude.com/docs/en/cli-reference), or both. Wiff runs these official command-line clients with whichever sign-in you have set up. See [Sign-in and billing](#sign-in-and-billing).
 
 ```sh
+git clone https://github.com/adit-chandra/wiff.git
+cd wiff
 mkdir -p ~/.local/bin
 go generate ./...
 go build -trimpath -o ~/.local/bin/wiff .
@@ -16,6 +20,10 @@ wiff --doctor
 ```
 
 With [just](https://github.com/casey/just), `just install` does the same. Set `WIFF_BIN_DIR` to install elsewhere. Run `just` to list the other recipes.
+
+For a quick try without Bun, `go install github.com/adit-chandra/wiff@latest` builds a version that shows plain diffs without syntax colors.
+
+Wiff is developed on macOS. CI also runs the tests on Linux. Windows is untested.
 
 `go generate` bundles [Pierre Diffs](https://diffs.com/) and its syntax grammars for embedding in the Go binary. At review time Wiff runs the bundle locally with Node.js 22+ or, if Node is absent, Bun. No packages are fetched during a review. A Go-only build without the bundle or a machine without a runtime can still display plain diffs.
 
@@ -56,9 +64,9 @@ For large changes the first client plans investigations by behavior, so a caller
 | Codex | `codex login` | `CODEX_API_KEY` or `codex login --with-api-key` |
 | Claude Code | `claude auth login` | `ANTHROPIC_API_KEY` |
 
-An exported key takes priority over a saved login, so usage is billed to the key. Unset it to use your subscription. `wiff --doctor` shows the sign-in each client reports, and each review prints it before starting.
+An exported key takes priority over a saved login, so usage is billed to the key. Unset it to use your subscription. `wiff --doctor` shows the sign-in each client reports and any gateway set with `ANTHROPIC_BASE_URL`. Each review prints the same before starting.
 
-Claude Code can also use its own gateway and cloud provider settings, such as `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_USE_BEDROCK`. Choose a model with `--model`, since Wiff ignores `ANTHROPIC_MODEL`. An `apiKeyHelper` in your user settings may not work because Wiff runs Claude Code without them.
+Claude Code can also use its own gateway and cloud provider settings, such as `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_USE_BEDROCK`. Choose a model with `--model`, since Wiff ignores `ANTHROPIC_MODEL`. An `apiKeyHelper` in your user settings doesn't work, even if `--doctor` reports it, because Wiff runs Claude Code without those settings.
 
 Wiff reads no credential files itself. It passes each client a limited environment containing only that client's credentials, and has Codex withhold variables named like keys, secrets or tokens from the commands it runs. Provider policies, usage limits and extra usage settings still apply. Sign-in alone cannot establish the billing of an individual request.
 
@@ -90,6 +98,8 @@ Use a trusted, already-local Docker image containing the dependencies and standa
 
 ## Data and limits
 
+See the [security policy](SECURITY.md) before reviewing code you don't trust.
+
 - In repo mode Wiff builds both versions in temporary directories from regular Git blobs. Untracked files, symlink targets, submodule contents and smudge filters are excluded. Git clean filters may run when collecting `-w`. Use trusted repositories. Large trees require temporary disk space for both versions.
 - The review client can inspect tracked files from both revisions, recent commit subjects, supplied context and test output. Selected content goes to the chosen providers. Read-only client settings and the review guide are not a filesystem isolation boundary. For a smaller input, pipe a reviewed text patch. Piped mode supplies no checkout or history and cannot run tests.
 - Git and ordinary unified text diffs are supported. Select one parent for combined merge diffs. File operations and binary change markers can be reviewed as metadata. Binary contents and non-UTF-8 patches are unsuitable for text review.
@@ -116,3 +126,7 @@ WIFF_EVAL_PROVIDER=claude go test -count=1 -v -run TestLiveReview
 ```
 
 Normal tests use local Git fixtures and fake provider executables. The Docker tests need a local image. The opt-in live evaluation consumes provider usage on a synthetic 66-file change and checks that a one-off configuration mistake stays visible and is cited by a finding.
+
+## License
+
+[MIT](LICENSE). Built with [Pierre Diffs](https://diffs.com/) (Apache-2.0).
