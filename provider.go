@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,9 +38,33 @@ var credentials = map[string][]string{
 // Claude Code needs these only when told to use a cloud provider.
 var cloudCredentials = []string{"AWS_", "AZURE_", "GOOGLE_", "GCLOUD_PROJECT", "CLOUD_ML_REGION", "VERTEX_REGION_"}
 
+func usesCloud() bool {
+	for _, name := range []string{"BEDROCK", "MANTLE", "VERTEX", "FOUNDRY", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"} {
+		switch strings.ToLower(os.Getenv("CLAUDE_CODE_USE_" + name)) {
+		case "", "0", "false", "no", "off":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// Settings that change which model or service answers belong in the cache key.
+func backend(client string) []string {
+	var env []string
+	for _, s := range cleanEnv(client) {
+		k, _, _ := strings.Cut(s, "=")
+		if strings.HasPrefix(k, "CLAUDE_CODE_USE_") || strings.HasPrefix(k, "ANTHROPIC_") && (strings.Contains(k, "_MODEL") || strings.HasSuffix(k, "_BASE_URL") || strings.HasSuffix(k, "_RESOURCE")) {
+			env = append(env, s)
+		}
+	}
+	slices.Sort(env)
+	return env
+}
+
 func cleanEnv(client string) []string {
 	allowed := credentials[client]
-	if client == "claude" && slices.ContainsFunc(os.Environ(), func(s string) bool { return strings.HasPrefix(s, "CLAUDE_CODE_USE_") }) {
+	if client == "claude" && usesCloud() {
 		allowed = slices.Concat(allowed, cloudCredentials)
 	}
 	var env []string
@@ -118,6 +143,14 @@ func checkClient(ctx context.Context, dir, name, model string) (Client, error) {
 			c.auth = auth.APIProvider
 		default:
 			c.auth = strings.ReplaceAll(auth.AuthMethod, "_", " ")
+		}
+		// A gateway receives the source under review, so name it.
+		if gateway := os.Getenv("ANTHROPIC_BASE_URL"); gateway != "" {
+			host := "a custom gateway"
+			if u, err := url.Parse(gateway); err == nil && u.Host != "" {
+				host = u.Host
+			}
+			c.auth += " via " + host
 		}
 	}
 	return c, nil
@@ -217,10 +250,9 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 		} else if msg == "" {
 			msg = string(b)
 			// Claude reports a rejected key inside its JSON result.
-			if c.Name == "claude" && json.Valid(b) {
-				if _, e := claudeResult(b); e != nil {
-					msg = e.Error()
-				}
+			var failed struct{ Result string }
+			if c.Name == "claude" && json.Unmarshal(b, &failed) == nil && failed.Result != "" {
+				msg = failed.Result
 			}
 		}
 		if len(msg) > 800 {

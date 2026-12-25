@@ -146,7 +146,11 @@ func cachePath(o options, in Input, clients []Client) string {
 	if root == "" {
 		return ""
 	}
-	key := digest(encode([]any{protocol, guide, schema(reflect.TypeOf(Review{})), clients, in}))
+	var backends [][]string
+	for _, c := range clients {
+		backends = append(backends, backend(c.Name))
+	}
+	key := digest(encode([]any{protocol, guide, schema(reflect.TypeOf(Review{})), clients, backends, in}))
 	return filepath.Join(root, key+".json")
 }
 

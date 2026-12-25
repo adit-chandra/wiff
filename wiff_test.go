@@ -191,12 +191,15 @@ func TestProviderEnvironment(t *testing.T) {
 	}
 	// Selecting a cloud provider above makes its credentials relevant.
 	check("AWS_SECRET_ACCESS_KEY", false, true)
+	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "0")
+	check("AWS_SECRET_ACCESS_KEY", false, false)
 }
 
 func TestSignIn(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("PATH", tmp+":"+os.Getenv("PATH"))
 	t.Setenv("CODEX_API_KEY", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
 	for _, tc := range []struct {
 		name, status string
 		exit         int
@@ -221,6 +224,11 @@ func TestSignIn(t *testing.T) {
 		if c.auth != tc.want || (err == nil) != (tc.want != "") {
 			t.Fatalf("%s %q: %q %v", tc.name, tc.status, c.auth, err)
 		}
+	}
+	write(t, filepath.Join(tmp, "claude"), "#!/bin/sh\necho '{\"loggedIn\":true,\"authMethod\":\"oauth_token\"}'\n")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://user:secret@gateway.example.com/v1")
+	if c, err := checkClient(t.Context(), tmp, "claude", ""); err != nil || c.auth != "oauth token via gateway.example.com" {
+		t.Fatal(c.auth, err)
 	}
 	t.Setenv("CODEX_API_KEY", "test")
 	write(t, filepath.Join(tmp, "codex"), "#!/bin/sh\ncase \"$*\" in *--version*) echo test 1;; *) exit 1;; esac\n")
@@ -329,6 +337,20 @@ func TestCache(t *testing.T) {
 	}
 	if cachePath(options{test: "run"}, a, nil) != "" {
 		t.Fatal("cached a test")
+	}
+	claude := []Client{{Name: "claude"}}
+	before := cachePath(options{}, a, claude)
+	t.Setenv("ANTHROPIC_API_KEY", "rotated")
+	if cachePath(options{}, a, claude) != before {
+		t.Fatal("a new key discarded the cache")
+	}
+	for _, k := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_USE_BEDROCK"} {
+		t.Setenv(k, "changed")
+		after := cachePath(options{}, a, claude)
+		if after == before {
+			t.Fatal("reused cache after changing", k)
+		}
+		before = after
 	}
 }
 
