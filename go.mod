@@ -1,4 +1,4 @@
-module wiff
+module github.com/adit-chandra/wiff
 
 go 1.24.0
 
