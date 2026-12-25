@@ -15,7 +15,7 @@ import (
 func TestLiveReview(t *testing.T) {
 	provider := os.Getenv("WIFF_EVAL_PROVIDER")
 	if provider == "" {
-		t.Skip("set WIFF_EVAL_PROVIDER to enable subscription inference")
+		t.Skip("set WIFF_EVAL_PROVIDER to enable live inference")
 	}
 	if !slices.Contains([]string{"claude", "codex", "both"}, provider) {
 		t.Fatal("expected claude, codex or both")

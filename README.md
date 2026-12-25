@@ -6,7 +6,7 @@ The name is the point: a review should let you smell the changes that matter bef
 
 ## Start
 
-Build with Go 1.24+, Git and [Bun](https://bun.sh/) for the diff renderer. Install [Codex](https://developers.openai.com/codex/noninteractive/) with a ChatGPT login, [Claude Code](https://code.claude.com/docs/en/cli-reference) with a Claude.ai login, or both. Wiff uses the official command-line clients. It has no API key setting.
+Build with Go 1.24+, Git and [Bun](https://bun.sh/) for the diff renderer. Install and sign in to [Codex](https://developers.openai.com/codex/noninteractive/), [Claude Code](https://code.claude.com/docs/en/cli-reference), or both. Wiff runs these official command-line clients with whichever sign-in you have set up. See [Sign-in and billing](#sign-in-and-billing).
 
 ```sh
 mkdir -p ~/.local/bin
@@ -49,7 +49,20 @@ Set `WIFF_PROVIDER` for a persistent preference. `--model` selects the review mo
 
 For large changes the first client plans investigations by behavior, so a caller and its tests can be read together. Wiff checks the assignment, bounds oversized tasks at hunk boundaries, and runs up to `--jobs` investigations at once (default 2). The last client orders the groups and checks interactions. Wiff rejects dropped or duplicated groups. Even fast mode may make multiple calls for planning, synthesis and validation repairs. The default review deadline is 15 minutes. Use `--timeout 30m` to change it.
 
-`--doctor` checks the clients' reported sign-in modes. Wiff passes a limited environment that omits API keys and reads no credential files itself. Provider policies, usage limits and extra usage settings still apply. Sign-in alone cannot establish the billing of an individual request. Tested on macOS with codex-cli 0.177.4 and Claude Code 2.1.348. Older versions may lack required flags.
+### Sign-in and billing
+
+| Client | Subscription | API key |
+|---|---|---|
+| Codex | `codex login` | `CODEX_API_KEY` or `codex login --with-api-key` |
+| Claude Code | `claude auth login` | `ANTHROPIC_API_KEY` |
+
+An exported key takes priority over a saved login, so usage is billed to the key. Unset it to use your subscription. `wiff --doctor` shows the sign-in each client reports, and each review prints it before starting.
+
+Claude Code can also use its own gateway and cloud provider settings, such as `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_USE_BEDROCK`. Choose a model with `--model`, since Wiff ignores `ANTHROPIC_MODEL`. An `apiKeyHelper` in your user settings may not work because Wiff runs Claude Code without them.
+
+Wiff reads no credential files itself. It passes each client a limited environment containing only that client's credentials, and has Codex withhold variables named like keys, secrets or tokens from the commands it runs. Provider policies, usage limits and extra usage settings still apply. Sign-in alone cannot establish the billing of an individual request.
+
+Tested on macOS with codex-cli 0.180.0 and Claude Code 2.1.358. Older versions may lack required flags.
 
 ## Reading a review
 

@@ -167,11 +167,65 @@ func TestClaudeFormats(t *testing.T) {
 }
 
 func TestProviderEnvironment(t *testing.T) {
-	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "OPENAI_API_KEY", "CODEX_API_KEY", "GIT_DIR", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY"} {
-		t.Setenv(k, "inherited")
-		if slices.Contains(cleanEnv(), k+"=inherited") {
-			t.Fatal(k)
+	for _, s := range os.Environ() {
+		if k, _, _ := strings.Cut(s, "="); strings.HasPrefix(k, "CLAUDE_CODE_USE_") {
+			t.Setenv(k, "") // Restore it after the test.
+			os.Unsetenv(k)
 		}
+	}
+	check := func(k string, codex, claude bool) {
+		t.Helper()
+		t.Setenv(k, "inherited")
+		for name, want := range map[string]bool{"codex": codex, "claude": claude} {
+			if slices.Contains(cleanEnv(name), k+"=inherited") != want {
+				t.Fatalf("%s passed to %s: want %t", k, name, want)
+			}
+		}
+	}
+	for _, k := range []string{"OPENAI_API_KEY", "GIT_DIR", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_MODEL"} {
+		check(k, false, false)
+	}
+	check("CODEX_API_KEY", true, false)
+	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"} {
+		check(k, false, true)
+	}
+	// Selecting a cloud provider above makes its credentials relevant.
+	check("AWS_SECRET_ACCESS_KEY", false, true)
+}
+
+func TestSignIn(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("PATH", tmp+":"+os.Getenv("PATH"))
+	t.Setenv("CODEX_API_KEY", "")
+	for _, tc := range []struct {
+		name, status string
+		exit         int
+		want         string
+	}{
+		{"codex", "Logged in using ChatGPT", 0, "ChatGPT"},
+		{"codex", "API key configured - sk-abc***xyz", 0, "API key"},
+		{"codex", "Logged in using sk-abc***xyz", 0, "a saved login"},
+		{"codex", "Not logged in", 1, ""},
+		{"claude", `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}`, 0, "Claude.ai"},
+		{"claude", `{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}`, 0, "API key"},
+		{"claude", `{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}`, 0, "bedrock"},
+		{"claude", `{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}`, 0, "oauth token"},
+		{"claude", `{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}`, 1, ""},
+	} {
+		path := filepath.Join(tmp, tc.name)
+		write(t, path, fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *--version*) echo test 1;; *) echo '%s'; exit %d;; esac\n", tc.status, tc.exit))
+		if err := os.Chmod(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		c, err := checkClient(t.Context(), tmp, tc.name, "")
+		if c.auth != tc.want || (err == nil) != (tc.want != "") {
+			t.Fatalf("%s %q: %q %v", tc.name, tc.status, c.auth, err)
+		}
+	}
+	t.Setenv("CODEX_API_KEY", "test")
+	write(t, filepath.Join(tmp, "codex"), "#!/bin/sh\ncase \"$*\" in *--version*) echo test 1;; *) exit 1;; esac\n")
+	if c, err := checkClient(t.Context(), tmp, "codex", ""); err != nil || c.auth != "API key" {
+		t.Fatal(c.auth, err)
 	}
 }
 

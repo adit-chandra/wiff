@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -22,18 +23,39 @@ type Client struct {
 	Name    string `json:"name"`
 	Model   string `json:"model,omitempty"`
 	Version string `json:"version"`
+	auth    string
 	verbose bool
 }
 
-func cleanEnv() []string {
+// Pass each client only its own credentials. It chooses between them and any
+// saved login by its own rules.
+var credentials = map[string][]string{
+	"codex":  {"CODEX_API_KEY"},
+	"claude": {"ANTHROPIC_", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_SKIP_", "CLAUDE_CODE_CLIENT_"},
+}
+
+// Claude Code needs these only when told to use a cloud provider.
+var cloudCredentials = []string{"AWS_", "AZURE_", "GOOGLE_", "GCLOUD_PROJECT", "CLOUD_ML_REGION", "VERTEX_REGION_"}
+
+func cleanEnv(client string) []string {
+	allowed := credentials[client]
+	if client == "claude" && slices.ContainsFunc(os.Environ(), func(s string) bool { return strings.HasPrefix(s, "CLAUDE_CODE_USE_") }) {
+		allowed = slices.Concat(allowed, cloudCredentials)
+	}
 	var env []string
 	for _, s := range os.Environ() {
 		k, _, _ := strings.Cut(s, "=")
 		switch k {
+		case "ANTHROPIC_MODEL":
+			// Only --model selects a model, so the cache key can include it.
+			continue
 		case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "TERM", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS":
 			env = append(env, s)
+			continue
 		}
-
+		if slices.ContainsFunc(allowed, func(prefix string) bool { return strings.HasPrefix(k, prefix) }) {
+			env = append(env, s)
+		}
 	}
 	return env
 }
@@ -41,7 +63,7 @@ func cleanEnv() []string {
 func (c Client) command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, c.Name, args...)
 	cmd.Dir = dir
-	cmd.Env = cleanEnv()
+	cmd.Env = cleanEnv(c.Name)
 	cmd.WaitDelay = 3 * time.Second
 	return cmd
 }
@@ -59,9 +81,24 @@ func checkClient(ctx context.Context, dir, name, model string) (Client, error) {
 	}
 	c.Version = strings.TrimSpace(string(v))
 	if name == "codex" {
+		// Login status ignores CODEX_API_KEY, though codex exec prefers it.
+		if os.Getenv("CODEX_API_KEY") != "" {
+			c.auth = "API key"
+			return c, nil
+		}
 		b, err := c.command(ctx, dir, "--no-daemon", "login", "status").CombinedOutput()
-		if err != nil || !strings.Contains(strings.ToLower(string(b)), "logged in using chatgpt") {
-			return c, errors.New("Codex needs ChatGPT sign-in. Run codex login and check codex login status")
+		if err != nil {
+			return c, errors.New("Codex is not signed in. Run codex login or set CODEX_API_KEY")
+		}
+		// Never show this output. It can contain part of the key.
+		status := strings.ToLower(string(b))
+		switch {
+		case strings.Contains(status, "chatgpt"):
+			c.auth = "ChatGPT"
+		case strings.Contains(status, "api key"):
+			c.auth = "API key"
+		default:
+			c.auth = "a saved login"
 		}
 	} else {
 		b, err := c.command(ctx, dir, "auth", "status", "--json").Output()
@@ -69,8 +106,18 @@ func checkClient(ctx context.Context, dir, name, model string) (Client, error) {
 			LoggedIn                bool
 			AuthMethod, APIProvider string
 		}
-		if err != nil || json.Unmarshal(b, &auth) != nil || !auth.LoggedIn || auth.AuthMethod != "claude.ai" || auth.APIProvider != "firstParty" {
-			return c, errors.New("Claude needs Claude.ai sign-in. Run claude auth login and check claude auth status")
+		if err != nil || json.Unmarshal(b, &auth) != nil || !auth.LoggedIn {
+			return c, errors.New("Claude Code is not signed in. Run claude auth login or set ANTHROPIC_API_KEY")
+		}
+		switch auth.AuthMethod {
+		case "claude.ai":
+			c.auth = "Claude.ai"
+		case "api_key":
+			c.auth = "API key"
+		case "third_party":
+			c.auth = auth.APIProvider
+		default:
+			c.auth = strings.ReplaceAll(auth.AuthMethod, "_", " ")
 		}
 	}
 	return c, nil
@@ -121,7 +168,9 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 		if err = os.WriteFile(file, spec, 0600); err != nil {
 			return err
 		}
-		args = []string{"--no-daemon", "exec", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--output-schema", file, "--output-last-message", last}
+		args = []string{"--no-daemon", "exec", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--output-schema", file, "--output-last-message", last,
+			// Keep credentials out of the commands the model runs.
+			"-c", "shell_environment_policy.ignore_default_excludes=false"}
 		if c.verbose {
 			args = append(args, "--json")
 		}
@@ -167,6 +216,12 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 			msg = stream.failure
 		} else if msg == "" {
 			msg = string(b)
+			// Claude reports a rejected key inside its JSON result.
+			if c.Name == "claude" && json.Valid(b) {
+				if _, e := claudeResult(b); e != nil {
+					msg = e.Error()
+				}
+			}
 		}
 		if len(msg) > 800 {
 			msg = msg[len(msg)-800:]

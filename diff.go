@@ -146,7 +146,7 @@ func highlight(ctx context.Context, dir string, hunks []Hunk) (diffViews, error)
 	if err := os.WriteFile(path, script, 0600); err != nil {
 		return nil, err
 	}
-	cmd.Dir, cmd.Env = dir, cleanEnv()
+	cmd.Dir, cmd.Env = dir, cleanEnv("")
 	cmd.Stdin = bytes.NewReader(encode(code))
 	out, err := cmd.Output()
 	if err != nil {

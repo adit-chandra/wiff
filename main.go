@@ -102,7 +102,7 @@ func providers(ctx context.Context, o options, tmp string) ([]Client, error) {
 			continue
 		}
 		if o.doctor {
-			output(os.Stdout).status("ready", c.Version+" · signed in via "+map[string]string{"codex": "ChatGPT", "claude": "Claude.ai"}[name])
+			output(os.Stdout).status("ready", c.Version+" · signed in with "+c.auth)
 		}
 		c.verbose = o.verbose
 		result = append(result, c)
@@ -249,6 +249,11 @@ func run(ctx context.Context, o options) error {
 		}
 	}
 	if report.Summary == "" || o.ask != "" || o.interactive {
+		for i, c := range clients {
+			if i == 0 || c.Name != clients[0].Name {
+				progress("sign-in", c.Name+" · "+c.auth)
+			}
+		}
 		if err = in.prepare(r, dir); err != nil {
 			return err
 		}
