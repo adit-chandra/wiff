@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"golang.org/x/term"
 )
 
 type options struct {
@@ -87,20 +89,37 @@ func parse(args []string) (options, error) {
 }
 
 func providers(ctx context.Context, o options, tmp string) ([]Client, error) {
+	const probeTimeout = 20 * time.Second
 	var result []Client
 	var problems []error
 	for _, name := range []string{"codex", "claude"} {
 		if !o.doctor && o.provider != "auto" && o.provider != "both" && o.provider != name {
 			continue
 		}
-		c, err := checkClient(ctx, tmp, name, o.model)
+		check, stop := context.WithTimeout(ctx, probeTimeout)
+		probe := begin(check, "provider", "Checking "+name+" sign-in")
+		c, err := checkClient(check, tmp, name, o.model)
+		if check.Err() == context.DeadlineExceeded {
+			err = fmt.Errorf("%s sign-in check timed out after %s", name, probeTimeout)
+		}
+		stop()
 		if err != nil {
+			if ctx.Err() != nil {
+				probe.end(ctx.Err())
+				return nil, ctx.Err()
+			}
+			if o.provider == "auto" && name == "codex" {
+				probe.finish("skipped", err.Error()+" · trying claude")
+			} else {
+				probe.end(err)
+			}
 			problems = append(problems, err)
 			if o.doctor {
 				output(os.Stdout).status("error", name+" · "+err.Error())
 			}
 			continue
 		}
+		probe.finish("done", name+" · signed in with "+c.auth)
 		if o.doctor {
 			output(os.Stdout).status("ready", c.Version+" · signed in with "+c.auth)
 		}
@@ -201,19 +220,49 @@ func run(ctx context.Context, o options) error {
 		_, err = providers(ctx, o, tmp)
 		return err
 	}
+	if o.show == "" {
+		var stop func()
+		ctx, stop = withActivity(ctx, output(os.Stderr))
+		defer stop()
+	}
 	deadline, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
+	source := o.rev
+	switch {
+	case o.stdin:
+		source = "patch from stdin"
+	case o.work:
+		source = "unstaged changes"
+	case o.staged:
+		source = "staged changes"
+	case source == "":
+		source = "HEAD"
+	}
+	// Don't repaint a live status row over a patch being typed or pasted.
+	var changes *activity
+	if o.stdin && term.IsTerminal(int(os.Stdin.Fd())) {
+		progress("input", "Paste a patch, then press Ctrl-D on a new line to review it")
+	} else {
+		changes = begin(deadline, "changes", "Reading "+source)
+	}
 	if o.context != "" {
 		b, e := os.ReadFile(o.context)
 		if e != nil {
+			changes.end(e)
 			return e
 		}
 		o.context = string(b)
 	}
 	in, r, err := collect(deadline, o, tmp)
 	if err != nil {
+		changes.end(err)
 		return err
 	}
+	files := make(map[string]bool)
+	for _, h := range in.Hunks {
+		files[h.File] = true
+	}
+	changes.finish("done", source+" · "+quantity(len(files), "file")+" · "+quantity(len(in.Hunks), "hunk"))
 	renderDiffs := func(hunks []Hunk) diffViews {
 		views, err := highlight(ctx, tmp, hunks)
 		if err != nil {
@@ -253,19 +302,21 @@ func run(ctx context.Context, o options) error {
 		}
 	}
 	if report.Summary == "" || o.ask != "" || o.interactive {
-		for i, c := range clients {
-			if i == 0 || c.Name != clients[0].Name {
-				progress("sign-in", c.Name+" · "+c.auth)
-			}
-		}
 		if err = in.prepare(r, dir); err != nil {
 			return err
 		}
 		if o.test != "" {
 			for _, name := range []string{"base", "head"} {
+				step := begin(deadline, "test "+name, "Running in Docker")
 				t, e := sandbox(deadline, dir, name, o.image, o.test)
 				if e != nil {
+					step.end(e)
 					return e
+				}
+				if t.Exit != 0 {
+					step.finish("warning", fmt.Sprintf("exit %d · continuing review", t.Exit))
+				} else {
+					step.finish("done", "Tests passed")
 				}
 				in.Tests = append(in.Tests, t)
 			}
@@ -345,8 +396,8 @@ func run(ctx context.Context, o options) error {
 			case idx[q].ID != "":
 				out.hunk(idx[q], views[q], "")
 			default:
-				if err = question(q); err != nil {
-					progress("error", err.Error())
+				if err = question(q); err != nil && ctx.Err() == nil {
+					reportError(err, o.timeout)
 				}
 			}
 			if ctx.Err() != nil {
@@ -355,6 +406,17 @@ func run(ctx context.Context, o options) error {
 		}
 	}
 	return nil
+}
+
+func reportError(err error, timeout time.Duration) {
+	switch {
+	case errors.Is(err, context.Canceled):
+		progress("canceled", "Stopped by user")
+	case errors.Is(err, context.DeadlineExceeded):
+		progress("error", fmt.Sprintf("Reached the %s time limit · use --timeout to allow more time", timeout))
+	default:
+		progress("error", err.Error())
+	}
 }
 
 func main() {
@@ -368,7 +430,7 @@ func main() {
 		cancel()
 	}
 	if err != nil {
-		progress("error", err.Error())
+		reportError(err, o.timeout)
 		os.Exit(1)
 	}
 }

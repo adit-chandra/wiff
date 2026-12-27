@@ -78,7 +78,9 @@ In a terminal, a review starts with every concern, most severe first, followed b
 
 Color terminals and HTML reports show unified diffs with old and new line numbers, syntax colors and highlights on changed words. Wiff checks the rendered lines against each original hunk and falls back to the source text if they differ. Use `NO_COLOR=1` for plain terminal output. Redirecting `--show` also prints the original hunk without styling.
 
-Progress and errors go to stderr. Add `--verbose` to follow agent messages, commands, file reads, searches, and validation retries as they happen. Each event identifies the provider and stage, including the job number for parallel reviews. Tool output previews show up to three lines and may include sensitive source. Wiff doesn't cache the transcript. Use `--no-cache` to watch a fresh run.
+Progress and errors go to stderr. In a color terminal, each active job has a live row with its elapsed time. Snapshots show entries processed, bytes read and files reused. Provider jobs show activity and tool counts. After 15 seconds without an update, Wiff shows the quiet time and remaining deadline. A check mark means the step succeeded. Retries, failed checks and timeouts stay visible. Redirected stderr and `NO_COLOR=1` use plain lines with updates every 15 seconds during long steps.
+
+Add `--verbose` to follow agent messages, commands, file reads, searches and validation details as they happen. Each event identifies the provider and stage, including the job number for parallel reviews. Tool output previews show up to three lines and may include sensitive source. Wiff doesn't cache the transcript. Use `--no-cache` to watch a fresh run.
 
 `--json` writes one indented report to stdout with revisions, patch, hunks, groups, findings, source excerpts, clients and any test results. To list concerns and their evidence IDs, run
 

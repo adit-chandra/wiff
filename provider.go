@@ -95,8 +95,6 @@ func (c Client) command(ctx context.Context, dir string, args ...string) *exec.C
 
 func checkClient(ctx context.Context, dir, name, model string) (Client, error) {
 	c := Client{Name: name, Model: model}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 	if name != "codex" && name != "claude" {
 		return c, fmt.Errorf("unknown provider %q", name)
 	}
@@ -187,7 +185,9 @@ func encode(v any) []byte {
 	return b
 }
 
-func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any, repair error) error {
+const maxAttempts = 3
+
+func (c Client) infer(ctx context.Context, dir string, step *activity, prompt string, target any, repair error) error {
 	tmp, err := os.MkdirTemp("", "wiff-output-")
 	if err != nil {
 		return err
@@ -201,19 +201,11 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 		if err = os.WriteFile(file, spec, 0600); err != nil {
 			return err
 		}
-		args = []string{"--no-daemon", "exec", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--output-schema", file, "--output-last-message", last,
+		args = []string{"--no-daemon", "exec", "--json", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--output-schema", file, "--output-last-message", last,
 			// Keep credentials out of the commands the model runs.
 			"-c", "shell_environment_policy.ignore_default_excludes=false"}
-		if c.verbose {
-			args = append(args, "--json")
-		}
 	} else {
-		args = []string{"-p", "--safe-mode", "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--json-schema", string(spec)}
-		if c.verbose {
-			args = append(args, "--output-format", "stream-json", "--verbose")
-		} else {
-			args = append(args, "--output-format", "json")
-		}
+		args = []string{"-p", "--safe-mode", "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--no-session-persistence", "--json-schema", string(spec), "--output-format", "stream-json", "--verbose"}
 	}
 	if c.Model != "" {
 		args = append(args, "--model", c.Model)
@@ -225,35 +217,33 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 	cmd.Stdin = strings.NewReader(prompt)
 	var stderr tail
 	cmd.Stderr = &stderr
-	var b []byte
-	var stream transcript
+	// Observe the event stream in both modes. Only --verbose can print
+	// provider messages, commands or tool results.
+	stream := transcript{provider: c.Name, stage: step.stage, dir: dir, step: step}
 	start := time.Now()
 	if c.verbose {
-		stream = transcript{out: output(os.Stderr), provider: c.Name, stage: stage, dir: dir}
-		if repair != nil {
-			stream.print("repair", repair.Error())
+		stream.out = output(os.Stderr)
+		if step.log != nil {
+			stream.out.Writer = step.log
 		}
-		cmd.Stdout = &stream
-		err = cmd.Run()
-		stream.event(stream.pending)
-		b = stream.result
-	} else {
-		b, err = cmd.Output()
 	}
+	if repair != nil {
+		step.retry("validation failed", true)
+		stream.print("repair", repair.Error())
+	} else {
+		step.update("starting")
+	}
+	cmd.Stdout = &stream
+	err = cmd.Run()
+	stream.event(stream.pending)
+	b := stream.result
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		msg := string(stderr)
-		if msg == "" && c.verbose {
+		if msg == "" {
 			msg = stream.failure
-		} else if msg == "" {
-			msg = string(b)
-			// Claude reports a rejected key inside its JSON result.
-			var failed struct{ Result string }
-			if c.Name == "claude" && json.Unmarshal(b, &failed) == nil && failed.Result != "" {
-				msg = failed.Result
-			}
 		}
 		if len(msg) > 800 {
 			msg = msg[len(msg)-800:]
@@ -271,6 +261,7 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 			return err
 		}
 	}
+	step.update("checking response")
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if !json.Valid(b) {
@@ -280,7 +271,7 @@ func (c Client) infer(ctx context.Context, dir, stage, prompt string, target any
 		return fmt.Errorf("%s review: %w", c.Name, err)
 	}
 	if c.verbose {
-		stream.done(target, time.Since(start))
+		stream.reply(target, time.Since(start))
 	}
 	return nil
 }

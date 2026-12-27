@@ -183,7 +183,7 @@ func request(in Input, hs []Hunk) string {
 	return p
 }
 
-func analyze(ctx context.Context, c Client, dir, stage string, in Input, job investigation, prior *Review) (Review, error) {
+func analyze(ctx context.Context, c Client, dir string, step *activity, in Input, job investigation, prior *Review) (Review, error) {
 	hs := job.hunks
 	base := request(in, hs)
 	if job.focus != "" {
@@ -194,9 +194,9 @@ func analyze(ctx context.Context, c Client, dir, stage string, in Input, job inv
 		p += "\nIndependently audit the patch against the draft below. Look especially for unsupported claims, hidden exceptions among mechanical or supporting changes, missed contracts, unmentioned behavior in multi-change hunks and false positives. Return a complete corrected review, retaining sound evidence. Draft data follows.\n" + string(encode(prior))
 	}
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for range maxAttempts {
 		var result Review
-		if err = c.infer(ctx, dir, stage, p, &result, err); err != nil {
+		if err = c.infer(ctx, dir, step, p, &result, err); err != nil {
 			return Review{}, err
 		}
 		if _, err = validate(result, hs, dir); err == nil {
@@ -223,7 +223,7 @@ type Overview struct {
 	Corrections []Correction `json:"corrections"`
 }
 
-func synthesize(ctx context.Context, c Client, dir string, in Input, parts []Review) (Review, error) {
+func synthesize(ctx context.Context, c Client, dir string, in Input, parts []Review) (result Review, err error) {
 	if len(parts) == 1 {
 		return parts[0], nil
 	}
@@ -238,17 +238,16 @@ func synthesize(ctx context.Context, c Client, dir string, in Input, parts []Rev
 		return Review{}, err
 	}
 	p := guide + "\n" + background(in) + "Override the review output format for synthesis. Read groups.json and catalog.txt. Trace interactions across groups. Return a single headline under 30 words that names the most important behavior or concern. Supply every group ID (G1 etc.) exactly once in order of review priority. Cross-check claims against the entire change. Fix mistakes and conflicting or redundant statements in corrections. For each affected group give its ID and the complete replacement title, explanation, findings and questions. Preserve valid findings and use only that group's hunk IDs for finding evidence. Use [] for corrections if none. Do not use internal group IDs in prose or include a changelog. Avoid unnecessary questions."
-	progress("synthesis", c.Name+" · "+quantity(len(parts), "review"))
-	var err error
-	for range 3 {
+	step := begin(ctx, "synthesis", c.Name+" · "+quantity(len(parts), "review"))
+	defer func() { step.end(err) }()
+	for range maxAttempts {
 		var o Overview
-		if err = c.infer(ctx, dir, "synthesis", p, &o, err); err != nil {
+		if err = c.infer(ctx, dir, step, p, &o, err); err != nil {
 			return Review{}, err
 		}
-		var r Review
-		if r, err = ordered(index, o); err == nil {
-			if _, err = validate(r, in.Hunks, dir); err == nil {
-				return r, nil
+		if result, err = ordered(index, o); err == nil {
+			if _, err = validate(result, in.Hunks, dir); err == nil {
+				return result, nil
 			}
 		}
 		p += "\nRepair this overview (" + err.Error() + "):\n" + string(encode(o))
@@ -314,8 +313,9 @@ func review(ctx context.Context, o options, dir string, in Input, clients []Clie
 					stage = "audit"
 				}
 				job := fmt.Sprintf("%d/%d", i+1, len(hs))
-				progress(stage, job+" · "+c.Name+" · "+quantity(len(group.hunks), "hunk"))
-				res, err := analyze(ctx, c, dir, stage+" "+job, in, group, draft)
+				step := begin(ctx, stage+" "+job, c.Name+" · "+quantity(len(group.hunks), "hunk"))
+				res, err := analyze(ctx, c, dir, step, in, group, draft)
+				step.end(err)
 				if err != nil {
 					once.Do(func() { fail = err; cancel() })
 					return
@@ -348,10 +348,16 @@ type exchange struct {
 	Response Answer
 }
 
-func ask(ctx context.Context, c Client, dir string, r Report, q string, history *[]exchange) error {
+func ask(ctx context.Context, c Client, dir string, r Report, q string, history *[]exchange) (err error) {
 	p := guide + "\n" + background(r.Input) + "Override the review format. Answer this follow-up using the snapshots, review.json and changes/. Give exact evidence hunk IDs and optional source citations. State uncertainty. Previous exchanges and question data follow.\n" + string(encode(*history)) + "\n" + q
+	step := begin(ctx, "ask", c.Name)
+	defer func() {
+		if err != nil {
+			step.end(err)
+		}
+	}()
 	var a Answer
-	if err := c.infer(ctx, dir, "ask", p, &a, nil); err != nil {
+	if err := c.infer(ctx, dir, step, p, &a, nil); err != nil {
 		return err
 	}
 	if len(a.Evidence)+len(a.Citations) == 0 || strings.TrimSpace(a.Answer) == "" {
@@ -380,6 +386,7 @@ func ask(ctx context.Context, c Client, dir string, r Report, q string, history 
 	if len(*history) > 4 {
 		*history = (*history)[1:]
 	}
+	step.end(nil)
 	fmt.Print(b.String())
 	return nil
 }

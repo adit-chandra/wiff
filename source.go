@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Hunk struct {
@@ -286,9 +287,62 @@ func splitDiff(diff string) ([]Hunk, error) {
 	return hunks, nil
 }
 
+type snapshotProgress struct {
+	step                   *activity
+	next                   time.Time
+	entries, total, reused int
+	bytes                  int64
+}
+
+// Count the bytes as they pass through so even a single large blob shows
+// progress. Only format a new message a few times per second.
+func (s *snapshotProgress) Write(p []byte) (int, error) {
+	s.bytes += int64(len(p))
+	s.refresh()
+	return len(p), nil
+}
+
+func (s *snapshotProgress) refresh() {
+	if now := time.Now(); !now.Before(s.next) {
+		s.next = now.Add(200 * time.Millisecond)
+		s.step.update(fmt.Sprintf("%d/%d entries · %s", s.entries, s.total, s.volume()))
+	}
+}
+
+func (s *snapshotProgress) volume() string {
+	size := float64(s.bytes)
+	unit := "B"
+	for _, u := range []string{"KB", "MB", "GB", "TB"} {
+		if size < 1000 {
+			break
+		}
+		size, unit = size/1000, u
+	}
+	text := fmt.Sprintf("%.3g %s read", size, unit)
+	if s.reused > 0 {
+		text += fmt.Sprintf(" · %d reused", s.reused)
+	}
+	return text
+}
+
 // Read regular blobs directly. Never follow symlinks, invoke smudge filters,
 // initialize submodules or execute repository code when creating snapshots.
-func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...string) error {
+func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...string) (err error) {
+	var counts snapshotProgress
+	files := 0
+	if shared != nil {
+		counts.step = begin(r.ctx, "snapshot", "Preparing "+filepath.Base(dest))
+		defer func() {
+			if r.ctx.Err() != nil {
+				err = r.ctx.Err()
+			}
+			if err != nil {
+				counts.step.end(err)
+				return
+			}
+			counts.step.finish("done", filepath.Base(dest)+" · "+quantity(files, "file")+" · "+counts.volume())
+		}()
+	}
 	if err := os.Mkdir(dest, 0700); err != nil {
 		return err
 	}
@@ -300,6 +354,7 @@ func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...stri
 	if err != nil {
 		return err
 	}
+	counts.total = strings.Count(entries, "\x00")
 	cmd := r.command("cat-file", "--batch")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -319,10 +374,14 @@ func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...stri
 		}
 	}()
 	rd := bufio.NewReader(out)
-	for _, entry := range strings.Split(entries, "\x00") {
+	for i, entry := range strings.Split(entries, "\x00") {
 		if entry == "" {
 			continue
 		}
+		if err = r.ctx.Err(); err != nil {
+			return err
+		}
+		counts.entries = i
 		meta, path, ok := strings.Cut(entry, "\t")
 		f := strings.Fields(meta)
 		if !ok || len(f) != 3 || !filepath.IsLocal(path) {
@@ -335,9 +394,12 @@ func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...stri
 		if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			return err
 		}
+		files++
 		// The complete ls-tree entry matches only for the same path, blob
 		// and mode. Link exclusively between our private read-only trees.
 		if prior := shared[entry]; prior != "" && os.Link(prior, target) == nil {
+			counts.reused++
+			counts.refresh()
 			continue
 		}
 		if _, err = fmt.Fprintln(stdin, f[2]); err != nil {
@@ -363,7 +425,11 @@ func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...stri
 		if err != nil {
 			return err
 		}
-		_, err = io.CopyN(file, rd, n)
+		var dst io.Writer = file
+		if shared != nil {
+			dst = io.MultiWriter(file, &counts)
+		}
+		_, err = io.CopyN(dst, rd, n)
 		closeErr := file.Close()
 		if err != nil {
 			return err

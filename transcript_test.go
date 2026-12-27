@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -79,9 +80,20 @@ func TestTranscriptFailures(t *testing.T) {
 	}
 }
 
-func TestVerboseCLI(t *testing.T) {
+func TestProgressCLI(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkProgressCLI(t, false) })
+	t.Run("verbose", func(t *testing.T) { checkProgressCLI(t, true) })
+}
+
+func checkProgressCLI(t *testing.T, verbose bool) {
 	marker := fakeProviders(t)
-	o, err := parse([]string{"--verbose", "--json", "--provider", "both", "HEAD"})
+	write(t, filepath.Join(filepath.Dir(marker), "invalid-once"), "")
+	t.Setenv("CODEX_API_KEY", "")
+	args := []string{"--json", "--provider", "both", "HEAD"}
+	if verbose {
+		args = append([]string{"--verbose"}, args...)
+	}
+	o, err := parse(args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,9 +123,23 @@ func TestVerboseCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"codex   review 1/1", "Checking imports.", "repair", "unassigned hunks H1", "claude  audit 1/1", "read", "head/app.py", "done"} {
-		if !bytes.Contains(log, []byte(want)) {
+	lines := strings.Join(strings.Fields(string(log)), " ")
+	for _, want := range []string{
+		"done changes HEAD · 1 file · 1 hunk", "done provider codex · signed in with ChatGPT",
+		"running snapshot Preparing base", "done snapshot head", "1 reused",
+		"running review 1/1", "retry review 1/1", "validation failed", "repair 1/2",
+		"done review 1/1 codex · 1 hunk · 2 tool calls", "done audit 1/1 claude · 1 hunk · 1 tool call",
+	} {
+		if !strings.Contains(lines, want) {
 			t.Fatalf("missing %q in %s", want, log)
+		}
+	}
+	if strings.ContainsAny(string(log), "\x1b\r") || strings.Count(lines, "done review 1/1") != 1 {
+		t.Fatalf("unexpected status output: %s", log)
+	}
+	for _, detail := range []string{"codex   review 1/1", "Checking imports.", "unassigned hunks H1", "claude  audit 1/1", "cat head/app.py", "private source", "head/app.py"} {
+		if bytes.Contains(log, []byte(detail)) != verbose {
+			t.Fatalf("unexpected transcript visibility for %q in %s", detail, log)
 		}
 	}
 	o.verbose = false

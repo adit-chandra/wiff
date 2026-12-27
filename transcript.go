@@ -15,6 +15,7 @@ import (
 // and Claude's last result, which can be followed by more events.
 type transcript struct {
 	out                  console
+	step                 *activity
 	provider, stage, dir string
 	pending, result      []byte
 	failure              string
@@ -36,6 +37,9 @@ func (s *transcript) Write(p []byte) (int, error) {
 }
 
 func (s *transcript) print(kind, text string) {
+	if s.out.Writer == nil {
+		return
+	}
 	c := s.out
 	style := "36"
 	switch kind {
@@ -47,8 +51,8 @@ func (s *transcript) print(kind, text string) {
 		style = "31"
 	case "repair":
 		style = "33"
-	case "done":
-		style = "32"
+	case "reply":
+		style = "2"
 	}
 	label := c.paint("2", fmt.Sprintf("  %-6s  %-10s  ", s.provider, s.stage)) + c.paint(style, fmt.Sprintf("%-6s", kind)) + "  "
 	text = clean(text)
@@ -75,7 +79,7 @@ func (s *transcript) print(kind, text string) {
 	c.aligned(label, text)
 }
 
-func (s *transcript) done(target any, elapsed time.Duration) {
+func (s *transcript) reply(target any, elapsed time.Duration) {
 	detail := elapsed.Round(time.Millisecond).String()
 	if elapsed >= time.Second {
 		detail = elapsed.Round(100 * time.Millisecond).String()
@@ -90,7 +94,7 @@ func (s *transcript) done(target any, elapsed time.Duration) {
 	case *Overview:
 		detail += " · " + result.Summary
 	}
-	s.print("done", detail)
+	s.print("reply", detail)
 }
 
 func (s *transcript) message(text string) {
@@ -127,15 +131,20 @@ func (s *transcript) codex(line []byte) {
 	}
 	item := e.Item
 	switch e.Type {
+	case "thread.started", "turn.started":
+		s.step.update("waiting for response")
 	case "item.started":
 		if item.Type == "command_execution" {
+			s.step.tool("running command")
 			s.print("run", item.Command)
 		}
 	case "item.completed":
 		switch item.Type {
 		case "agent_message":
+			s.step.update("message received")
 			s.message(item.Text)
 		case "command_execution":
+			s.step.update("waiting for response")
 			if item.Exit != 0 || item.Status == "failed" {
 				s.print("error", fmt.Sprintf("exit %d · %s", item.Exit, item.Output))
 			} else if strings.TrimSpace(item.Output) != "" {
@@ -146,6 +155,11 @@ func (s *transcript) codex(line []byte) {
 		}
 	case "error":
 		s.failure = e.Message
+		if strings.HasPrefix(strings.ToLower(e.Message), "reconnecting") {
+			s.step.retry("reconnecting", false)
+		} else {
+			s.step.update("provider error")
+		}
 		s.print("error", e.Message)
 	case "turn.failed":
 		s.failure = e.Error.Message
@@ -154,8 +168,8 @@ func (s *transcript) codex(line []byte) {
 
 func (s *transcript) claude(line []byte) {
 	var e struct {
-		Type, Result string
-		Message      struct {
+		Type, Subtype, Result string
+		Message               struct {
 			Content []struct {
 				Type, Text, Name, ID string
 				ToolID               string `json:"tool_use_id"`
@@ -171,6 +185,14 @@ func (s *transcript) claude(line []byte) {
 	if json.Unmarshal(line, &e) != nil {
 		return
 	}
+	if e.Type == "system" {
+		switch e.Subtype {
+		case "init":
+			s.step.update("waiting for response")
+		case "api_retry":
+			s.step.retry("retrying request", false)
+		}
+	}
 	if e.Type == "result" {
 		s.result = bytes.Clone(line)
 		s.failure = e.Result
@@ -179,15 +201,19 @@ func (s *transcript) claude(line []byte) {
 	for _, block := range e.Message.Content {
 		switch {
 		case e.Type == "assistant" && block.Type == "text":
+			s.step.update("message received")
 			s.message(block.Text)
 		case e.Type == "assistant" && block.Type == "tool_use":
 			in := block.Input
 			switch block.Name {
 			case "StructuredOutput":
+				s.step.update("writing answer")
 				s.structuredID = block.ID
 			case "Read":
+				s.step.tool("reading file")
 				s.print("read", in.File)
 			case "Grep", "Glob":
+				s.step.tool("searching files")
 				args := []string{fmt.Sprintf("%q", in.Pattern)}
 				for _, arg := range []string{in.Path, in.Glob} {
 					if arg != "" {
@@ -197,6 +223,10 @@ func (s *transcript) claude(line []byte) {
 				s.print(strings.ToLower(block.Name), strings.Join(args, "  "))
 			}
 		case e.Type == "user" && block.Type == "tool_result":
+			s.step.update("waiting for response")
+			if s.out.Writer == nil {
+				continue
+			}
 			if !block.IsError && block.ToolID != "" && block.ToolID == s.structuredID {
 				continue
 			}

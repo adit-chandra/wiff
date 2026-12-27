@@ -310,8 +310,10 @@ case "$0" in
  case " $* " in
   *" --json "*)
    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Checking imports."}}'
-   if [ ! -e "${0%/*}/retry" ]; then
-     touch "${0%/*}/retry"
+   echo '{"type":"item.started","item":{"type":"command_execution","command":"cat head/app.py"}}'
+   echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"private source","exit_code":0}}'
+   if [ -e "${0%/*}/invalid-once" ]; then
+     mv "${0%/*}/invalid-once" "${0%/*}/retried"
      FAKE='{"summary":"Incomplete","groups":[]}'
    fi;;
  esac
