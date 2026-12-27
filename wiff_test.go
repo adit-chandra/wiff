@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -92,6 +93,23 @@ func TestTrees(t *testing.T) {
 	first, _, e := collect(t.Context(), options{rev: "HEAD~"}, t.TempDir())
 	if e != nil || len(first.Hunks) != 3 {
 		t.Fatal(first, e)
+	}
+}
+
+func TestPatchWaitRespectsDeadline(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	// Release even a broken, blocking reader so the test can report a failure.
+	guard := time.AfterFunc(3*time.Second, func() { writer.Close() })
+	defer guard.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := readPatch(ctx, reader); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("open pipe ignored review deadline: %v", err)
 	}
 }
 

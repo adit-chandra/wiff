@@ -51,6 +51,9 @@ func (r repo) git(args ...string) (string, error) {
 	cmd := r.command(args...)
 	b, err := cmd.Output()
 	if err != nil {
+		if r.ctx.Err() != nil {
+			return "", r.ctx.Err()
+		}
 		var e *exec.ExitError
 		if errors.As(err, &e) {
 			return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(e.Stderr)))
@@ -147,11 +150,30 @@ func (r *repo) localTrees(tmp string, work bool) (string, string, error) {
 	return staged, head, err
 }
 
+// An inherited pipe or terminal may not support read deadlines. Patch mode
+// owns stdin until the CLI exits, including when the writer never sends EOF.
+func readPatch(ctx context.Context, stdin *os.File) ([]byte, error) {
+	var data []byte
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		data, err = io.ReadAll(stdin)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return data, err
+	case <-ctx.Done():
+		stdin.Close()
+		return nil, ctx.Err()
+	}
+}
+
 func collect(ctx context.Context, o options, tmp string) (Input, repo, error) {
 	in := Input{Context: o.context}
 	r := repo{ctx: ctx}
 	if o.stdin {
-		b, err := io.ReadAll(os.Stdin)
+		b, err := readPatch(ctx, os.Stdin)
 		if err != nil {
 			return in, r, err
 		}
@@ -172,6 +194,9 @@ func collect(ctx context.Context, o options, tmp string) (Input, repo, error) {
 		}
 		b, err := r.command("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--find-renames", "--submodule=short", "-U3", in.Base, in.Head, "--").Output()
 		if err != nil {
+			if ctx.Err() != nil {
+				return in, r, ctx.Err()
+			}
 			return in, r, fmt.Errorf("git diff: %w", err)
 		}
 		in.Diff = string(b)
