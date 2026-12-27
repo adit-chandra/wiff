@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,6 +19,7 @@ type console struct {
 	width int
 	color bool
 	light bool
+	brief bool // Fold long evidence and clip unchanged lines.
 }
 
 func output(file *os.File) console {
@@ -42,8 +45,9 @@ func (c console) paint(code, text string) string {
 
 // Keep wrapped text aligned with the first word, even with styled labels.
 func (c console) paragraph(prefix, text string) {
-	text = ansi.Wordwrap(text, min(c.width, 100)-ansi.StringWidth(prefix), "")
-	c.aligned(prefix, text)
+	// Wordwrap always breaks after a hyphen, which splits flags and paths.
+	text = ansi.Wordwrap(strings.ReplaceAll(text, "-", "\u2011"), min(c.width, 100)-ansi.StringWidth(prefix), "")
+	c.aligned(prefix, strings.ReplaceAll(text, "\u2011", "-"))
 }
 
 func (c console) aligned(prefix, text string) {
@@ -103,7 +107,17 @@ func quantity(n int, word string) string {
 	return fmt.Sprintf("%d %s", n, word)
 }
 
-func (c console) review(r Report, views diffViews, full bool) {
+// Limits on the diff rows a brief review shows, per hunk and in total.
+const (
+	hunkRows   = 24
+	reviewRows = 60
+)
+
+// A terminal gets concerns first, then a short walkthrough with small hunks
+// inline. Full and redirected reviews keep every primary hunk and excerpt.
+// It reports the first hunk it folded, if any.
+func (c console) review(r Report, views diffViews, full bool) (folded string) {
+	c.brief = c.width > 0 && !full
 	idx := indexHunks(r)
 	findings, unresolved := count(r)
 	if c.color {
@@ -119,41 +133,141 @@ func (c console) review(r Report, views diffViews, full bool) {
 		}
 		fmt.Fprintf(c, "%s  %s\n", c.paint(style, fmt.Sprintf("%s test · exit %d", t.Side, t.Exit)), clean(t.Command))
 	}
+	c.concerns(r.Groups, idx)
+	room := reviewRows
 	for i, g := range r.Groups {
 		fmt.Fprintln(c)
-		c.paragraph(c.paint("36", fmt.Sprintf("%d.  ", i+1)), c.paint("1", g.Title))
-		c.paragraph("", clean(g.Explanation))
-		for _, f := range g.Findings {
-			style := map[string]string{"high": "1;31", "medium": "1;33", "low": "1;36"}[f.Severity]
-			c.paragraph("  "+c.paint(style, f.Severity)+"  ", clean(f.Concern)+"  "+c.paint("2", "["+strings.Join(f.Evidence, ", ")+"]"))
-		}
+		number := fmt.Sprintf("%d.  ", i+1)
+		indent := strings.Repeat(" ", len(number))
+		c.paragraph(c.paint("36", number), c.paint("1", g.Title))
+		c.paragraph(indent, clean(g.Explanation))
 		for _, q := range g.Questions {
-			c.paragraph(c.paint("1;35", "  ?  "), clean(q))
+			c.paragraph(indent+c.paint("1;35", "?")+"  ", clean(q))
+		}
+		if len(g.Citations) > 0 && c.brief {
+			c.paragraph(indent, c.paint("2", "See "+sources(g.Citations)))
 		}
 		for _, ref := range g.Citations {
-			c.citation(ref, r.Excerpts[ref])
+			if !c.brief {
+				c.citation(ref, r.Excerpts[ref])
+			}
 		}
 		for _, id := range g.Unresolved {
 			c.hunk(idx[id], views[id], "Unresolved")
 		}
+		listing := false
 		for _, id := range g.Primary {
-			c.hunk(idx[id], views[id], "Evidence")
+			var b strings.Builder
+			block := c
+			block.Writer = &b
+			block.hunk(idx[id], views[id], "Evidence")
+			rows := strings.Count(ansi.Hardwrap(b.String(), c.width, true), "\n")
+			if c.brief && rows > min(hunkRows, room) {
+				if !listing {
+					fmt.Fprintln(c)
+				}
+				fmt.Fprintln(c, c.title(idx[id], views[id], ""))
+				listing = true
+				if folded == "" {
+					folded = id
+				}
+				continue
+			}
+			listing = false
+			room -= rows
+			io.WriteString(c, b.String())
+		}
+		if len(g.Supporting)+len(g.Mechanical) > 0 && !listing {
+			fmt.Fprintln(c)
 		}
 		if len(g.Supporting) > 0 {
-			fmt.Fprintln(c, c.paint("2", "Supporting  "+strings.Join(g.Supporting, "  ")))
+			c.paragraph(c.paint("2", "Supporting  "), c.paint("2", located(g.Supporting, idx)))
 		}
 		if len(g.Mechanical) > 0 {
-			fmt.Fprintln(c, c.paint("2", "Mechanical  "+strings.Join(g.Mechanical, "  ")))
+			c.paragraph(c.paint("2", "Mechanical  "), c.paint("2", strings.Join(g.Mechanical, "  ")))
 		}
 	}
 	if full {
 		c.original(r.Input, views)
 	}
+	return folded
+}
+
+func (c console) concerns(groups []Group, idx map[string]Hunk) {
+	var all []Finding
+	for _, g := range groups {
+		all = append(all, g.Findings...)
+	}
+	rank := []string{"high", "medium", "low"}
+	slices.SortStableFunc(all, func(a, b Finding) int {
+		return slices.Index(rank, a.Severity) - slices.Index(rank, b.Severity)
+	})
+	for _, f := range all {
+		style := map[string]string{"high": "1;31", "medium": "1;33", "low": "1;36"}[f.Severity]
+		fmt.Fprintln(c)
+		c.paragraph(c.paint(style, f.Severity)+"  ", c.paint("2", located(f.Evidence, idx)))
+		c.paragraph("  ", clean(f.Concern))
+	}
+}
+
+// Name the file beside each ID so a reader needn't look the ID up.
+func located(ids []string, idx map[string]Hunk) string {
+	var names []string
+	for _, id := range ids {
+		names = append(names, id+" "+path.Base(idx[id].name()))
+	}
+	return strings.Join(names, " · ")
+}
+
+// Shorten head/file.go#1-9 and head/file.go#20-30 to file.go:1-9, 20-30.
+func sources(refs []string) string {
+	var b strings.Builder
+	last := ""
+	for _, ref := range refs {
+		i := strings.LastIndex(ref, "#")
+		file, lines := strings.TrimPrefix(ref[:i], "head/"), ref[i+1:]
+		switch {
+		case file == last:
+			b.WriteString(", " + lines)
+		case last == "":
+			b.WriteString(file + ":" + lines)
+		default:
+			b.WriteString(" · " + file + ":" + lines)
+		}
+		last = file
+	}
+	return b.String()
 }
 
 func (c console) citation(ref, excerpt string) {
-	fmt.Fprintln(c, c.paint("2", ref))
-	fmt.Fprintln(c, clean(excerpt))
+	fmt.Fprintln(c, "\n"+c.paint("2", ref))
+	m := citePattern.FindStringSubmatch(ref)
+	if c.width == 0 || m == nil {
+		fmt.Fprintln(c, clean(excerpt))
+		return
+	}
+	first, _ := strconv.Atoi(m[3])
+	for i, line := range strings.Split(clean(excerpt), "\n") {
+		gutter := fmt.Sprintf(" %*d  ", len(m[4]), first+i)
+		line = strings.ReplaceAll(line, "\t", "    ")
+		c.aligned(c.paint("2", gutter), ansi.Wrap(line, c.width-len(gutter)-1, ""))
+	}
+}
+
+func (c console) title(h Hunk, v diffView, kind string) string {
+	style := "36"
+	if kind == "Unresolved" {
+		style = "1;33"
+	}
+	if c.brief && kind == "Evidence" {
+		kind = ""
+	}
+	label := c.paint(style, strings.TrimSpace(kind+" "+h.ID))
+	if len(v.Rows) == 0 {
+		return label + "  " + c.paint("1", h.name())
+	}
+	return fmt.Sprintf("%s  %s  %s %s", label, c.paint("1", v.Name),
+		c.paint("92", fmt.Sprintf("+%d", v.Adds)), c.paint("91", fmt.Sprintf("-%d", v.Dels)))
 }
 
 func (c console) hunk(h Hunk, v diffView, kind string) {
@@ -161,18 +275,14 @@ func (c console) hunk(h Hunk, v diffView, kind string) {
 		fmt.Fprintln(c, clean(h.patch()))
 		return
 	}
-	style := "36"
-	if kind == "Unresolved" {
-		style = "1;33"
+	if !c.color {
+		v = diffView{}
 	}
-	label := c.paint(style, strings.TrimSpace(kind+" "+h.ID))
-	if !c.color || len(v.Rows) == 0 {
-		fmt.Fprintf(c, "\n%s  %s\n", label, c.paint("1", h.File))
+	fmt.Fprintln(c, "\n"+c.title(h, v, kind))
+	if len(v.Rows) == 0 {
 		c.patch(strings.TrimPrefix(h.Text, h.File+"\n"))
 		return
 	}
-	fmt.Fprintf(c, "\n%s  %s  %s %s\n", label, c.paint("1", v.Name),
-		c.paint("92", fmt.Sprintf("+%d", v.Adds)), c.paint("91", fmt.Sprintf("-%d", v.Dels)))
 	c.rows(v)
 }
 
@@ -205,7 +315,11 @@ func lineNumber(n int) string {
 func (c console) rows(v diffView) {
 	for _, row := range v.Rows {
 		if row.Sign == "" {
-			fmt.Fprintln(c, c.paint("2", row.Meta))
+			meta := c.paint("2", row.Meta)
+			if c.brief {
+				meta = ansi.Truncate(meta, c.width-1, "…")
+			}
+			fmt.Fprintln(c, meta)
 			continue
 		}
 		var b strings.Builder
@@ -241,11 +355,26 @@ func (c console) rows(v diffView) {
 			}
 			b.WriteString(strings.ReplaceAll(t.Text, "\t", "    "))
 		}
-		line := ansi.Hardwrap(b.String(), c.width-len(g)-1, true)
-		line = strings.ReplaceAll(line, "\n", "\n"+strings.Repeat(" ", len(g)))
+		width, fill := c.width-len(g)-1, ""
 		if bg != "" {
-			line += "\033[48;2;" + bg + "m\033[K"
+			fill = "\033[48;2;" + bg + "m\033[K"
 		}
-		fmt.Fprintln(c, c.paint(gutter, g)+line+"\033[0m")
+		text := ansi.Wrap(b.String(), width, "")
+		if c.brief && bg == "" {
+			text = ansi.Truncate(b.String(), max(1, width), "…")
+		}
+		fmt.Fprint(c, c.paint(gutter, g))
+		mark = ""
+		for i, line := range strings.Split(text, "\n") {
+			if i > 0 {
+				// The fill replaced any changed-word background still open.
+				fmt.Fprint(c, "\n"+strings.Repeat(" ", len(g))+mark)
+			}
+			fmt.Fprint(c, line+fill)
+			if j := strings.LastIndex(line, "\033[48;2;"); j >= 0 {
+				mark = line[j : j+strings.IndexByte(line[j:], 'm')+1]
+			}
+		}
+		fmt.Fprintln(c, "\033[0m")
 	}
 }

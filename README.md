@@ -74,7 +74,7 @@ Tested on macOS with codex-cli 0.180.0 and Claude Code 2.1.358. Older versions m
 
 ## Reading a review
 
-Primary evidence and unresolved changes appear inline. Supporting work and mechanical repetition stay available by ID and expand in the standalone HTML report. Use `--full` to append the original patch in the terminal. In `-i`, enter a hunk ID, `/diff`, `/quit`, or a question. Follow-ups use the first client, the same snapshots, and up to four previous exchanges. Questions require a hunk or a valid source range.
+In a terminal, a review starts with every concern, most severe first, followed by a short walkthrough. Unresolved changes and small primary hunks appear inline, with long unchanged lines clipped. Longer hunks are listed with their file and size, and extra source ranges as `file:lines`. Open one hunk with `--show H3`, or use `--full` to expand every primary hunk and source excerpt and append the original patch. Redirected output always includes the primary hunks and excerpts. Supporting work and mechanical repetition stay available by ID and expand in the standalone HTML report. In `-i`, enter a hunk ID, `/diff`, `/quit`, or a question. Follow-ups use the first client, the same snapshots, and up to four previous exchanges. Questions require a hunk or a valid source range.
 
 Color terminals and HTML reports show unified diffs with old and new line numbers, syntax colors and highlights on changed words. Wiff checks the rendered lines against each original hunk and falls back to the source text if they differ. Use `NO_COLOR=1` for plain terminal output. Redirecting `--show` also prints the original hunk without styling.
 

@@ -38,7 +38,7 @@ func parse(args []string) (options, error) {
 	f.BoolVar(&o.staged, "staged", false, "staged changes")
 	f.BoolVar(&o.stdin, "stdin", false, "read a patch without repository context")
 	f.BoolVar(&o.noCache, "no-cache", false, "disable cache reads and writes")
-	f.BoolVar(&o.full, "full", false, "include the full original diff")
+	f.BoolVar(&o.full, "full", false, "expand primary diffs and excerpts, then append the original patch")
 	f.StringVar(&o.show, "show", "", "print one original hunk, e.g. H3 (offline)")
 	f.BoolVar(&o.json, "json", false, "print the full report as indented JSON")
 	f.StringVar(&o.html, "html", "", "save a standalone HTML review to a new file")
@@ -302,8 +302,12 @@ func run(ctx context.Context, o options) error {
 	if o.json {
 		return jsonReport(os.Stdout, report)
 	}
-	out.review(report, views, o.full)
+	folded := out.review(report, views, o.full)
 	if o.ask == "" && !o.interactive {
+		if folded != "" {
+			fmt.Fprintln(out)
+			out.paragraph("", out.paint("2", "Longer diffs are folded. Rerun with --show "+folded+" to open one, --full for everything, or -i to browse and ask questions."))
+		}
 		return nil
 	}
 	if err = os.WriteFile(filepath.Join(dir, "review.json"), encode(report.Review), 0400); err != nil {

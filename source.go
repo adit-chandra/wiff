@@ -371,6 +371,21 @@ func (in Input) prepare(r repo, dir string) error {
 	return os.WriteFile(filepath.Join(dir, "catalog.txt"), catalog.Bytes(), 0400)
 }
 
+// Shorten "diff --git a/x b/x" to x. Renames and other headers stay whole.
+func (h Hunk) name() string {
+	s, _ := strings.CutPrefix(h.File, "diff --git ")
+	trim := func(side string) string {
+		if len(side) > 2 && side[1] == '/' {
+			return side[2:]
+		}
+		return side
+	}
+	if half := len(s) / 2; half > 0 && s[half] == ' ' && trim(s[:half]) == trim(s[half+1:]) {
+		return trim(s[:half])
+	}
+	return s
+}
+
 func (h Hunk) patch() string {
 	if h.Header == "file change" {
 		return h.Text

@@ -27,7 +27,7 @@ func indexHunks(r Report) map[string]Hunk {
 	return idx
 }
 
-// A normal terminal review never displays folded hunks. Avoid sending
+// A normal terminal review only lists the other hunks by ID. Avoid sending
 // potentially large generated changes to the highlighter in that case.
 func inlineEvidence(r Report) []Hunk {
 	idx := indexHunks(r)
