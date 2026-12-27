@@ -288,7 +288,7 @@ func splitDiff(diff string) ([]Hunk, error) {
 
 // Read regular blobs directly. Never follow symlinks, invoke smudge filters,
 // initialize submodules or execute repository code when creating snapshots.
-func (r repo) snapshot(ref, dest string, paths ...string) error {
+func (r repo) snapshot(ref, dest string, shared map[string]string, paths ...string) error {
 	if err := os.Mkdir(dest, 0700); err != nil {
 		return err
 	}
@@ -335,6 +335,11 @@ func (r repo) snapshot(ref, dest string, paths ...string) error {
 		if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			return err
 		}
+		// The complete ls-tree entry matches only for the same path, blob
+		// and mode. Link exclusively between our private read-only trees.
+		if prior := shared[entry]; prior != "" && os.Link(prior, target) == nil {
+			continue
+		}
 		if _, err = fmt.Fprintln(stdin, f[2]); err != nil {
 			return err
 		}
@@ -369,6 +374,9 @@ func (r repo) snapshot(ref, dest string, paths ...string) error {
 		if c, e := rd.ReadByte(); e != nil || c != '\n' {
 			return errors.New("bad git blob delimiter")
 		}
+		if shared != nil {
+			shared[entry] = target
+		}
 	}
 	stdin.Close()
 	return cmd.Wait()
@@ -377,8 +385,9 @@ func (r repo) snapshot(ref, dest string, paths ...string) error {
 func digest(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
 func (in Input) prepare(r repo, dir string) error {
 	if in.Base != "" {
+		shared := make(map[string]string)
 		for _, side := range []struct{ name, ref string }{{"base", in.Base}, {"head", in.Head}} {
-			if err := r.snapshot(side.ref, filepath.Join(dir, side.name)); err != nil {
+			if err := r.snapshot(side.ref, filepath.Join(dir, side.name), shared); err != nil {
 				return fmt.Errorf("%s snapshot: %w", side.name, err)
 			}
 		}
@@ -436,7 +445,7 @@ func (in Input) citedFiles(r repo, dir string, saved Review) error {
 			files = append(files, path)
 		}
 		if len(files) > 0 {
-			if err := r.snapshot(ref, filepath.Join(dir, side), files...); err != nil {
+			if err := r.snapshot(ref, filepath.Join(dir, side), nil, files...); err != nil {
 				return err
 			}
 		}

@@ -96,6 +96,36 @@ func TestTrees(t *testing.T) {
 	}
 }
 
+func TestSnapshotReuse(t *testing.T) {
+	git := repoFixture(t)
+	git("restore", "--staged", "--", "app.py")
+	git("update-index", "--chmod=+x", "app.py")
+	in, r, err := collect(t.Context(), options{staged: true}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err = in.prepare(r, dir); err != nil {
+		t.Fatal(err)
+	}
+	stat := func(path ...string) os.FileInfo {
+		t.Helper()
+		info, err := os.Stat(filepath.Join(path...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	base, head := stat(dir, "base", "other.txt"), stat(dir, "head", "other.txt")
+	if !os.SameFile(base, head) || os.SameFile(head, stat("other.txt")) || head.Mode().Perm() != 0400 {
+		t.Fatal("unchanged file must be shared only between private read-only snapshots")
+	}
+	base, head = stat(dir, "base", "app.py"), stat(dir, "head", "app.py")
+	if os.SameFile(base, head) || base.Mode().Perm() != 0400 || head.Mode().Perm() != 0500 {
+		t.Fatal("executable change lost")
+	}
+}
+
 func TestPatchWaitRespectsDeadline(t *testing.T) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
